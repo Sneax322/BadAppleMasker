@@ -601,17 +601,20 @@
     reader.readAsDataURL(file);
   }
 
-  // Fast offline export: avoids per-frame GOP re-seeking by using linear decode
-  // when possible, pauses background rAF rendering, and pipelines VideoEncoder.
+  // Fast offline export using WebCodecs + mp4-muxer (H.264/AVC) or webm-muxer (VP9/VP8)
   async function runWebCodecsExport(fps = 24, scale = 0.75) {
-    const { Muxer, ArrayBufferTarget } = await import(
-      "https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs"
-    );
-
     const srcW = els.outputCanvas.width;
     const srcH = els.outputCanvas.height;
-    const w = Math.max(2, Math.round(srcW * scale) & ~1);
-    const h = Math.max(2, Math.round(srcH * scale) & ~1);
+    let w = Math.max(2, Math.round(srcW * scale) & ~1);
+    let h = Math.max(2, Math.round(srcH * scale) & ~1);
+
+    // Cap mobile export resolution if needed for hardware H.264 encoders
+    const maxDim = 1280;
+    if (Math.max(w, h) > maxDim) {
+      const ratio = maxDim / Math.max(w, h);
+      w = Math.max(2, Math.round(w * ratio) & ~1);
+      h = Math.max(2, Math.round(h * ratio) & ~1);
+    }
 
     const exportCanvas = document.createElement("canvas");
     exportCanvas.width = w;
@@ -622,58 +625,93 @@
     const totalFrames = Math.max(1, Math.ceil(duration * fps));
     const frameDurUs = Math.round(1_000_000 / fps);
 
-    const target = new ArrayBufferTarget();
-    const muxer = new Muxer({
-      target,
-      video: {
-        codec: "V_VP9",
+    // Probe codecs in order: H.264 (mobile Chrome friendly) first, then VP9/VP8
+    const candidates = [
+      { container: "mp4", muxerCodec: "avc", codec: "avc1.42E01E", avcFormat: "annexb" },
+      { container: "mp4", muxerCodec: "avc", codec: "avc1.4D401F", avcFormat: "annexb" },
+      { container: "mp4", muxerCodec: "avc", codec: "avc1.640028", avcFormat: "annexb" },
+      { container: "webm", muxerCodec: "V_VP9", codec: "vp09.00.10.08" },
+      { container: "webm", muxerCodec: "V_VP8", codec: "vp8" },
+    ];
+
+    let chosen = null;
+    for (const cand of candidates) {
+      const cfg = {
+        codec: cand.codec,
         width: w,
         height: h,
-        frameRate: fps,
-      },
-    });
+        bitrate: 2_500_000,
+        framerate: fps,
+      };
+      if (cand.avcFormat) {
+        cfg.avc = { format: cand.avcFormat };
+      }
+      try {
+        const res = await VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) {
+          chosen = { ...cand, config: res.config || cfg };
+          break;
+        }
+      } catch {
+        // try next codec
+      }
+    }
+
+    if (!chosen) {
+      throw new Error("NO SUPPORTED WEBCODECS H.264/VP9/VP8 ENCODER IN THIS BROWSER.");
+    }
+
+    let muxer;
+    let target;
+    let addChunk;
+    let finalizeMuxer;
+    let mimeType;
+    let ext;
+
+    if (chosen.container === "mp4") {
+      const mp4Mod = await import("https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.mjs");
+      target = new mp4Mod.ArrayBufferTarget();
+      muxer = new mp4Mod.Muxer({
+        target,
+        video: {
+          codec: "avc",
+          width: w,
+          height: h,
+          frameRate: fps,
+        },
+        fastStart: "in-memory",
+      });
+      addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+      finalizeMuxer = () => muxer.finalize();
+      mimeType = "video/mp4";
+      ext = "mp4";
+    } else {
+      const webmMod = await import("https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs");
+      target = new webmMod.ArrayBufferTarget();
+      muxer = new webmMod.Muxer({
+        target,
+        video: {
+          codec: chosen.muxerCodec,
+          width: w,
+          height: h,
+          frameRate: fps,
+        },
+      });
+      addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+      finalizeMuxer = () => muxer.finalize();
+      mimeType = "video/webm";
+      ext = "webm";
+    }
 
     let encodeError = null;
     const encoder = new VideoEncoder({
-      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      output: (chunk, meta) => addChunk(chunk, meta),
       error: (err) => {
         encodeError = err;
       },
     });
 
-    const configs = [
-      {
-        codec: "vp09.00.10.08",
-        width: w,
-        height: h,
-        bitrate: 2_500_000,
-        framerate: fps,
-        hardwareAcceleration: "prefer-hardware",
-      },
-      {
-        codec: "vp8",
-        width: w,
-        height: h,
-        bitrate: 2_500_000,
-        framerate: fps,
-        hardwareAcceleration: "prefer-hardware",
-      },
-    ];
-
-    let chosen = null;
-    for (const cfg of configs) {
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res.supported) {
-          chosen = cfg;
-          break;
-        }
-      } catch {}
-    }
-    if (!chosen) {
-      throw new Error("NO SUPPORTED WEBCODECS VP9/VP8 ENCODER IN THIS BROWSER.");
-    }
-    encoder.configure(chosen);
+    encoder.configure(chosen.config);
 
     const prevPlaying = state.playing;
     const prevLoop = state.loop;
@@ -705,7 +743,7 @@
       frame.close();
 
       if (frameIndex % 8 === 0 || frameIndex === totalFrames - 1) {
-        updateExportUI(timestampSec, duration, `ENCODING ${frameIndex + 1} / ${totalFrames}`);
+        updateExportUI(timestampSec, duration, `ENCODING ${chosen.container.toUpperCase()} ${frameIndex + 1} / ${totalFrames}`);
         await new Promise((r) => setTimeout(r, 0));
       }
     };
@@ -720,7 +758,6 @@
           await encodeCurrentCanvas(i, t);
         }
       } else if (typeof els.sourceVideo.requestVideoFrameCallback === "function") {
-        // Linear decode pass: avoids expensive GOP keyframe re-seeking on long videos
         els.sourceVideo.currentTime = 0;
         await new Promise((resolve) => {
           const onSeeked = () => {
@@ -770,7 +807,6 @@
           els.sourceVideo.requestVideoFrameCallback(onFrame);
         });
       } else {
-        // Fallback seek loop if requestVideoFrameCallback is unavailable
         for (let i = 0; i < totalFrames; i++) {
           if (state.exportCancelled || encodeError) break;
           const t = Math.min(duration, i / fps);
@@ -789,15 +825,15 @@
       if (encodeError) throw encodeError;
 
       if (!state.exportCancelled) {
-        updateExportUI(duration, duration, "FINALIZING WEBM...");
+        updateExportUI(duration, duration, `FINALIZING ${ext.toUpperCase()}...`);
         await encoder.flush();
-        muxer.finalize();
+        finalizeMuxer();
 
-        const blob = new Blob([target.buffer], { type: "video/webm" });
+        const blob = new Blob([target.buffer], { type: mimeType });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `mask-01-export-${w}x${h}-${fps}fps-${Date.now()}.webm`;
+        a.download = `mask-01-export-${w}x${h}-${fps}fps-${Date.now()}.${ext}`;
         a.click();
         URL.revokeObjectURL(url);
       }
@@ -853,7 +889,7 @@
       } catch {}
     }
 
-    const mimeTypes = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+    const mimeTypes = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
     const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
 
     state.recordedChunks = [];
@@ -875,11 +911,12 @@
           els.sourceVideo.muted = state.exportPrevMuted;
         }
         if (!state.exportCancelled && state.recordedChunks.length > 0) {
-          const blob = new Blob(state.recordedChunks, { type: "video/webm" });
+          const isMp4 = mimeType.includes("mp4");
+          const blob = new Blob(state.recordedChunks, { type: isMp4 ? "video/mp4" : "video/webm" });
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = `mask-01-full-${Date.now()}.webm`;
+          a.download = `mask-01-full-${Date.now()}.${isMp4 ? "mp4" : "webm"}`;
           a.click();
           URL.revokeObjectURL(url);
         }
