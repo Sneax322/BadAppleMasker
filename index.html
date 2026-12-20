@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MASK // 01 — Dual-Image Silhouette Compositor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark">MASK // 01</span>
+        <span class="brand-sub">DUAL-IMAGE SILHOUETTE COMPOSITOR</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="renderBackend" class="meta-badge">WEBGL</span>
+        <span id="resBadge" class="meta-badge">640×480</span>
+        <button id="toggleSrcBtn" class="btn" type="button">CUSTOM SRC</button>
+        <button id="resetSrcBtn" class="btn" type="button">RESET: BAD APPLE</button>
+      </div>
+    </header>
+
+    <!-- Error / Notice Banner -->
+    <div id="statusBanner" class="status-banner hidden" role="alert">
+      <span id="statusText"></span>
+      <button id="dismissBannerBtn" class="btn-inline" type="button">DISMISS</button>
+    </div>
+
+    <!-- Custom Source Drawer -->
+    <section id="customSrcDrawer" class="src-drawer hidden">
+      <div class="drawer-row">
+        <div class="drawer-field">
+          <label class="micro-label" for="videoFileInput">UPLOAD VIDEO (.MP4 / .WEBM)</label>
+          <input id="videoFileInput" type="file" accept="video/*" class="file-input" />
+        </div>
+        <div class="drawer-field">
+          <label class="micro-label" for="videoUrlInput">OR LOAD VIDEO URL</label>
+          <div class="url-group">
+            <input id="videoUrlInput" type="url" placeholder="https://example.com/clip.mp4" class="text-input" />
+            <button id="loadUrlBtn" class="btn" type="button">LOAD</button>
+          </div>
+        </div>
+        <div class="drawer-field drawer-narrow">
+          <label class="micro-label" for="validationMode">DUAL-TONE CHECK</label>
+          <select id="validationMode" class="select-input">
+            <option value="strict">STRICT</option>
+            <option value="lenient">LENIENT</option>
+          </select>
+        </div>
+      </div>
+      <p class="drawer-note">
+        Default source expects <code>./video_1.mp4</code> (Bad Apple!!). If missing, a built-in procedural silhouette demo runs automatically. Custom videos are validated locally to ensure they are predominantly two-tone monochrome.
+      </p>
+    </section>
+
+    <!-- Main Asymmetric Workbench -->
+    <main class="workbench">
+      <!-- Left: Dominant Video Stage + Transport -->
+      <section class="stage-pane">
+        <div class="stage-wrap">
+          <canvas id="outputCanvas" width="640" height="480"></canvas>
+          <div id="stageOverlay" class="stage-overlay">DEMO STREAM</div>
+        </div>
+
+        <!-- Transport & Scrubber Bar -->
+        <div class="transport-bar">
+          <div class="transport-controls">
+            <button id="playPauseBtn" class="btn btn-primary" type="button">PLAY</button>
+            <button id="loopBtn" class="btn active" type="button">LOOP: ON</button>
+            <button id="muteBtn" class="btn" type="button">AUDIO: ON</button>
+            <span id="timecode" class="timecode">00:00.00 / 00:00.00</span>
+          </div>
+          <div class="scrubber-wrap">
+            <input id="scrubber" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek timeline" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Patch Bays & Parameter Rack -->
+      <aside class="rack-pane">
+        <!-- Dual Image Slots -->
+        <div class="rack-section">
+          <div class="section-head">
+            <span class="micro-label">PATCH BAYS</span>
+            <button id="swapBtn" class="btn-inline" type="button">SWAP A ⇄ B</button>
+          </div>
+          <div class="slots-grid">
+            <div id="slotA" class="slot-card" tabindex="0" data-slot="A">
+              <div class="slot-header">
+                <span class="slot-id">A / BLK</span>
+                <span id="slotAName" class="slot-name">PROCEDURAL</span>
+              </div>
+              <canvas id="thumbA" class="slot-thumb" width="160" height="100"></canvas>
+              <div class="slot-actions">
+                <button class="btn-inline" data-upload="A" type="button">FILE</button>
+                <button class="btn-inline" data-paste="A" type="button">PASTE</button>
+              </div>
+              <input id="fileA" type="file" accept="image/*" hidden />
+            </div>
+
+            <div id="slotB" class="slot-card" tabindex="0" data-slot="B">
+              <div class="slot-header">
+                <span class="slot-id">B / WHT</span>
+                <span id="slotBName" class="slot-name">PROCEDURAL</span>
+              </div>
+              <canvas id="thumbB" class="slot-thumb" width="160" height="100"></canvas>
+              <div class="slot-actions">
+                <button class="btn-inline" data-upload="B" type="button">FILE</button>
+                <button class="btn-inline" data-paste="B" type="button">PASTE</button>
+              </div>
+              <input id="fileB" type="file" accept="image/*" hidden />
+            </div>
+          </div>
+        </div>
+
+        <!-- Mask Controls -->
+        <div class="rack-section">
+          <div class="section-head">
+            <span class="micro-label">MASK</span>
+            <button id="invertBtn" class="btn-inline" type="button">INVERT: OFF</button>
+          </div>
+          <div class="param-row">
+            <div class="param-label">
+              <span>THRESHOLD</span>
+              <span id="valThreshold" class="mono-val">0.50</span>
+            </div>
+            <input id="threshold" type="range" min="0" max="1" step="0.01" value="0.50" />
+          </div>
+          <div class="param-row">
+            <div class="param-label">
+              <span>SOFTNESS</span>
+              <span id="valSoftness" class="mono-val">0.04</span>
+            </div>
+            <input id="softness" type="range" min="0" max="0.25" step="0.01" value="0.04" />
+          </div>
+          <div class="param-row">
+            <div class="param-label">
+              <span>FIT MODE</span>
+              <select id="fitMode" class="select-input compact">
+                <option value="cover">COVER</option>
+                <option value="contain">CONTAIN</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Layer A Transform -->
+        <div class="rack-section">
+          <div class="section-head">
+            <span class="micro-label">LAYER A (BLK) TRANSFORM</span>
+            <button id="resetABtn" class="btn-inline" type="button">RESET</button>
+          </div>
+          <div class="param-row">
+            <div class="param-label">
+              <span>SCALE</span>
+              <span id="valScaleA" class="mono-val">1.00×</span>
+            </div>
+            <input id="scaleA" type="range" min="0.5" max="3" step="0.01" value="1" />
+          </div>
+          <div class="param-grid-2">
+            <div class="param-row">
+              <div class="param-label">
+                <span>OFFSET X</span>
+                <span id="valOffXA" class="mono-val">0.00</span>
+              </div>
+              <input id="offXA" type="range" min="-0.5" max="0.5" step="0.01" value="0" />
+            </div>
+            <div class="param-row">
+              <div class="param-label">
+                <span>OFFSET Y</span>
+                <span id="valOffYA" class="mono-val">0.00</span>
+              </div>
+              <input id="offYA" type="range" min="-0.5" max="0.5" step="0.01" value="0" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Layer B Transform -->
+        <div class="rack-section">
+          <div class="section-head">
+            <span class="micro-label">LAYER B (WHT) TRANSFORM</span>
+            <button id="resetBBtn" class="btn-inline" type="button">RESET</button>
+          </div>
+          <div class="param-row">
+            <div class="param-label">
+              <span>SCALE</span>
+              <span id="valScaleB" class="mono-val">1.00×</span>
+            </div>
+            <input id="scaleB" type="range" min="0.5" max="3" step="0.01" value="1" />
+          </div>
+          <div class="param-grid-2">
+            <div class="param-row">
+              <div class="param-label">
+                <span>OFFSET X</span>
+                <span id="valOffXB" class="mono-val">0.00</span>
+              </div>
+              <input id="offXB" type="range" min="-0.5" max="0.5" step="0.01" value="0" />
+            </div>
+            <div class="param-row">
+              <div class="param-label">
+                <span>OFFSET Y</span>
+                <span id="valOffYB" class="mono-val">0.00</span>
+              </div>
+              <input id="offYB" type="range" min="-0.5" max="0.5" step="0.01" value="0" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Export Controls -->
+        <div class="rack-section export-section">
+          <div class="section-head">
+            <span class="micro-label">EXPORT (LOCAL)</span>
+            <span id="recState" class="micro-label">IDLE</span>
+          </div>
+          <div class="export-buttons">
+            <button id="exportWebmBtn" class="btn btn-primary" type="button">REC WEBM</button>
+            <button id="exportPngBtn" class="btn" type="button">SAVE PNG</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Hidden source video & fallback demo canvas -->
+  <video id="sourceVideo" playsinline crossorigin="anonymous" hidden></video>
+  <canvas id="demoCanvas" width="640" height="480" hidden></canvas>
+  <canvas id="analysisCanvas" width="64" height="48" hidden></canvas>
+
+  <script src="./app.js"></script>
+</body>
+</html>
