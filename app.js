@@ -664,8 +664,32 @@
     }
   }
 
+  // Tells you exactly WHY a worker would fail to load, instead of a generic "crashed".
+  const WORKER_URL = "./export-worker.js";
+  const MEDIABUNNY_URL = "./mediabunny.min.mjs";
+
+  async function preflightWorkerAssets() {
+    if (location.protocol === "file:") {
+      throw new Error("OPEN THE PAGE VIA http://localhost (A LOCAL SERVER), NOT file:// — MODULE WORKERS CAN'T LOAD FROM file://");
+    }
+    for (const rel of [WORKER_URL, MEDIABUNNY_URL]) {
+      const url = new URL(rel, location.href).href;
+      let res;
+      try {
+        res = await fetch(url, { cache: "no-store" });
+      } catch (e) {
+        throw new Error(`CANNOT FETCH ${url} (NETWORK/CSP/BLOCKER)`);
+      }
+      if (!res.ok) {
+        throw new Error(`${rel} NOT FOUND (HTTP ${res.status}) AT ${url} — UPLOAD IT NEXT TO index.html`);
+      }
+      try { res.body && res.body.cancel(); } catch {}
+    }
+  }
+
   async function runWorkerMediabunnyExport(size) {
     const { w, h } = size;
+    await preflightWorkerAssets();
     const suggestedName = `mask-01-export-${w}x${h}-${Date.now()}.mp4`;
 
     // Must be requested on the main thread during the user gesture.
@@ -692,7 +716,7 @@
 
     return new Promise((resolve, reject) => {
       // NOTE: filename must match the uploaded worker file.
-      const worker = new Worker("./export-worker-v2.js", { type: "module" });
+      const worker = new Worker(WORKER_URL, { type: "module" });
       activeExportWorker = worker;
 
       let settled = false;

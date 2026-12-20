@@ -17,7 +17,7 @@ import {
   EncodedPacketSink,
   EncodedAudioPacketSource,
   canEncodeVideo,
-} from "https://cdn.jsdelivr.net/npm/mediabunny@1.17.1/dist/bundles/mediabunny.min.mjs";
+} from "./mediabunny.min.mjs";
 
 const PASSTHROUGH_AUDIO = ["aac", "mp3", "opus"];
 const AUDIO_LEAD_SECONDS = 1; // audio may run at most this far ahead of video (keeps mux interleaved, RAM bounded)
