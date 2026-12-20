@@ -601,14 +601,46 @@
     reader.readAsDataURL(file);
   }
 
-  // Fast offline export using WebCodecs + mp4-muxer (H.264/AVC) or webm-muxer (VP9/VP8)
-  async function runWebCodecsExport(fps = 24, scale = 0.75) {
+  // Dedicated Web Worker + OffscreenCanvas + Mediabunny H.264 MP4 export
+  let activeExportWorker = null;
+
+  function canUseWorkerMediabunnyExport() {
+    return (
+      typeof Worker !== "undefined" &&
+      typeof OffscreenCanvas !== "undefined" &&
+      typeof VideoEncoder !== "undefined" &&
+      typeof VideoFrame !== "undefined" &&
+      typeof createImageBitmap === "function"
+    );
+  }
+
+  async function pickOutputWritableStream(suggestedName) {
+    if (typeof window.showSaveFilePicker !== "function") return null;
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName,
+        types: [
+          {
+            description: "MP4 Video",
+            accept: { "video/mp4": [".mp4"] },
+          },
+        ],
+      });
+      return await handle.createWritable();
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("EXPORT_CANCELLED_BY_USER");
+      }
+      return null;
+    }
+  }
+
+  async function runWorkerMediabunnyExport() {
     const srcW = els.outputCanvas.width;
     const srcH = els.outputCanvas.height;
-    let w = Math.max(2, Math.round(srcW * scale) & ~1);
-    let h = Math.max(2, Math.round(srcH * scale) & ~1);
+    let w = Math.max(2, srcW & ~1);
+    let h = Math.max(2, srcH & ~1);
 
-    // Cap mobile export resolution if needed for hardware H.264 encoders
     const maxDim = 1280;
     if (Math.max(w, h) > maxDim) {
       const ratio = maxDim / Math.max(w, h);
@@ -616,248 +648,110 @@
       h = Math.max(2, Math.round(h * ratio) & ~1);
     }
 
-    const exportCanvas = document.createElement("canvas");
-    exportCanvas.width = w;
-    exportCanvas.height = h;
-    const exportCtx = exportCanvas.getContext("2d");
-
     const duration = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
-    const totalFrames = Math.max(1, Math.ceil(duration * fps));
-    const frameDurUs = Math.round(1_000_000 / fps);
+    const suggestedName = `mask-01-export-${w}x${h}-${Date.now()}.mp4`;
 
-    // Probe codecs in order: H.264 (mobile Chrome friendly) first, then VP9/VP8
-    const candidates = [
-      { container: "mp4", muxerCodec: "avc", codec: "avc1.42E01E", avcFormat: "annexb" },
-      { container: "mp4", muxerCodec: "avc", codec: "avc1.4D401F", avcFormat: "annexb" },
-      { container: "mp4", muxerCodec: "avc", codec: "avc1.640028", avcFormat: "annexb" },
-      { container: "webm", muxerCodec: "V_VP9", codec: "vp09.00.10.08" },
-      { container: "webm", muxerCodec: "V_VP8", codec: "vp8" },
-    ];
+    // Must be requested on main thread during user gesture
+    const writableStream = await pickOutputWritableStream(suggestedName);
 
-    let chosen = null;
-    for (const cand of candidates) {
-      const cfg = {
-        codec: cand.codec,
-        width: w,
-        height: h,
-        bitrate: 2_500_000,
-        framerate: fps,
-      };
-      if (cand.avcFormat) {
-        cfg.avc = { format: cand.avcFormat };
-      }
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res.supported) {
-          chosen = { ...cand, config: res.config || cfg };
-          break;
-        }
-      } catch {
-        // try next codec
-      }
-    }
+    const [bitmapA, bitmapB] = await Promise.all([
+      createImageBitmap(state.imgA),
+      createImageBitmap(state.imgB),
+    ]);
 
-    if (!chosen) {
-      throw new Error("NO SUPPORTED WEBCODECS H.264/VP9/VP8 ENCODER IN THIS BROWSER.");
-    }
-
-    let muxer;
-    let target;
-    let addChunk;
-    let finalizeMuxer;
-    let mimeType;
-    let ext;
-
-    if (chosen.container === "mp4") {
-      const mp4Mod = await import("https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.mjs");
-      target = new mp4Mod.ArrayBufferTarget();
-      muxer = new mp4Mod.Muxer({
-        target,
-        video: {
-          codec: "avc",
-          width: w,
-          height: h,
-          frameRate: fps,
-        },
-        fastStart: "in-memory",
-      });
-      addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
-      finalizeMuxer = () => muxer.finalize();
-      mimeType = "video/mp4";
-      ext = "mp4";
-    } else {
-      const webmMod = await import("https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs");
-      target = new webmMod.ArrayBufferTarget();
-      muxer = new webmMod.Muxer({
-        target,
-        video: {
-          codec: chosen.muxerCodec,
-          width: w,
-          height: h,
-          frameRate: fps,
-        },
-      });
-      addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
-      finalizeMuxer = () => muxer.finalize();
-      mimeType = "video/webm";
-      ext = "webm";
-    }
-
-    let encodeError = null;
-    const encoder = new VideoEncoder({
-      output: (chunk, meta) => addChunk(chunk, meta),
-      error: (err) => {
-        encodeError = err;
-      },
-    });
-
-    encoder.configure(chosen.config);
+    const videoFile =
+      state.sourceMode === "video" && els.videoFileInput.files && els.videoFileInput.files[0]
+        ? els.videoFileInput.files[0]
+        : null;
+    const videoUrl =
+      state.sourceMode === "video" && !videoFile
+        ? (els.sourceVideo.currentSrc || els.sourceVideo.src || "./video_1.mp4")
+        : null;
 
     const prevPlaying = state.playing;
-    const prevLoop = state.loop;
-    const prevMuted = state.muted;
-    const prevRate = els.sourceVideo.playbackRate;
-
     state.playing = false;
     els.playPauseBtn.textContent = "PLAY";
-    if (state.sourceMode === "video") {
-      els.sourceVideo.pause();
-      els.sourceVideo.loop = false;
-      els.sourceVideo.muted = true;
-    }
+    if (state.sourceMode === "video") els.sourceVideo.pause();
 
-    const encodeCurrentCanvas = async (frameIndex, timestampSec) => {
-      renderComposite();
-      exportCtx.drawImage(els.outputCanvas, 0, 0, w, h);
+    return new Promise((resolve, reject) => {
+      const worker = new Worker("./export-worker.js", { type: "module" });
+      activeExportWorker = worker;
 
-      const frame = new VideoFrame(exportCanvas, {
-        timestamp: frameIndex * frameDurUs,
-        duration: frameDurUs,
-      });
-
-      while (encoder.encodeQueueSize > 16 && !state.exportCancelled && !encodeError) {
-        await new Promise((r) => setTimeout(r, 1));
-      }
-
-      encoder.encode(frame, { keyFrame: frameIndex % (fps * 2) === 0 });
-      frame.close();
-
-      if (frameIndex % 8 === 0 || frameIndex === totalFrames - 1) {
-        updateExportUI(timestampSec, duration, `ENCODING ${chosen.container.toUpperCase()} ${frameIndex + 1} / ${totalFrames}`);
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    };
-
-    try {
-      if (state.sourceMode === "demo") {
-        for (let i = 0; i < totalFrames; i++) {
-          if (state.exportCancelled || encodeError) break;
-          const t = Math.min(duration, i / fps);
-          state.demoTime = t;
-          renderDemoFrame(t);
-          await encodeCurrentCanvas(i, t);
+      const cleanup = () => {
+        activeExportWorker = null;
+        worker.terminate();
+        state.playing = prevPlaying;
+        els.playPauseBtn.textContent = state.playing ? "PAUSE" : "PLAY";
+        if (state.playing && state.sourceMode === "video") {
+          els.sourceVideo.play().catch(() => {});
         }
-      } else if (typeof els.sourceVideo.requestVideoFrameCallback === "function") {
-        els.sourceVideo.currentTime = 0;
-        await new Promise((resolve) => {
-          const onSeeked = () => {
-            els.sourceVideo.removeEventListener("seeked", onSeeked);
-            resolve();
-          };
-          els.sourceVideo.addEventListener("seeked", onSeeked);
-          setTimeout(resolve, 500);
-        });
+      };
 
-        let frameIdx = 0;
-        let nextTargetTime = 0;
-        let done = false;
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg) return;
 
-        await els.sourceVideo.play().catch(() => {});
-
-        await new Promise((resolve) => {
-          const onEnded = () => {
-            done = true;
-            resolve();
-          };
-          els.sourceVideo.addEventListener("ended", onEnded, { once: true });
-
-          const onFrame = async (_now, metadata) => {
-            if (state.exportCancelled || encodeError || done) {
-              resolve();
-              return;
-            }
-            const mediaTime = metadata && typeof metadata.mediaTime === "number"
-              ? metadata.mediaTime
-              : els.sourceVideo.currentTime;
-
-            while (mediaTime >= nextTargetTime && frameIdx < totalFrames && !state.exportCancelled) {
-              await encodeCurrentCanvas(frameIdx, nextTargetTime);
-              frameIdx++;
-              nextTargetTime = frameIdx / fps;
-            }
-
-            if (frameIdx >= totalFrames || els.sourceVideo.ended) {
-              done = true;
-              resolve();
-              return;
-            }
-            els.sourceVideo.requestVideoFrameCallback(onFrame);
-          };
-
-          els.sourceVideo.requestVideoFrameCallback(onFrame);
-        });
-      } else {
-        for (let i = 0; i < totalFrames; i++) {
-          if (state.exportCancelled || encodeError) break;
-          const t = Math.min(duration, i / fps);
-          await new Promise((resolve) => {
-            const onSeeked = () => {
-              els.sourceVideo.removeEventListener("seeked", onSeeked);
-              resolve();
-            };
-            els.sourceVideo.addEventListener("seeked", onSeeked);
-            els.sourceVideo.currentTime = t;
-          });
-          await encodeCurrentCanvas(i, t);
+        if (msg.type === "progress") {
+          els.exportPct.textContent = `${Math.round(msg.pct)}%`;
+          els.exportProgressBar.style.width = `${msg.pct.toFixed(1)}%`;
+          els.exportTimeText.textContent = `${formatTime(msg.current)} / ${formatTime(msg.total)}`;
+          els.exportStatusText.textContent = msg.status || "ENCODING...";
+        } else if (msg.type === "done") {
+          if (!msg.streamed && msg.buffer) {
+            const blob = new Blob([msg.buffer], { type: "video/mp4" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = suggestedName;
+            a.click();
+            URL.revokeObjectURL(url);
+          }
+          cleanup();
+          resolve();
+        } else if (msg.type === "cancelled") {
+          cleanup();
+          resolve();
+        } else if (msg.type === "error") {
+          cleanup();
+          reject(new Error(msg.message || "WORKER EXPORT FAILED."));
         }
-      }
+      };
 
-      if (encodeError) throw encodeError;
+      worker.onerror = (err) => {
+        cleanup();
+        reject(new Error(err && err.message ? err.message : "WORKER CRASHED."));
+      };
 
-      if (!state.exportCancelled) {
-        updateExportUI(duration, duration, `FINALIZING ${ext.toUpperCase()}...`);
-        await encoder.flush();
-        finalizeMuxer();
+      const payload = {
+        type: "start",
+        sourceMode: state.sourceMode,
+        videoFile,
+        videoUrl,
+        demoDuration: state.demoDuration,
+        fps: 30,
+        width: w,
+        height: h,
+        bitrate: 4_000_000,
+        params: {
+          threshold: state.threshold,
+          softness: state.softness,
+          invert: state.invert,
+          fitMode: state.fitMode,
+          layerA: { ...state.layerA },
+          layerB: { ...state.layerB },
+        },
+        bitmapA,
+        bitmapB,
+        writableStream,
+      };
 
-        const blob = new Blob([target.buffer], { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `mask-01-export-${w}x${h}-${fps}fps-${Date.now()}.${ext}`;
-        a.click();
-        URL.revokeObjectURL(url);
-      }
-    } finally {
-      try {
-        els.sourceVideo.pause();
-        els.sourceVideo.playbackRate = prevRate;
-        els.sourceVideo.loop = prevLoop;
-        els.sourceVideo.muted = prevMuted;
-      } catch {}
-      try {
-        encoder.close();
-      } catch {}
-      state.loop = prevLoop;
-      state.muted = prevMuted;
-      state.playing = prevPlaying;
-      els.playPauseBtn.textContent = state.playing ? "PAUSE" : "PLAY";
-      if (state.playing && state.sourceMode === "video") {
-        els.sourceVideo.play().catch(() => {});
-      }
-    }
+      const transfer = [bitmapA, bitmapB];
+      if (writableStream) transfer.push(writableStream);
+      worker.postMessage(payload, transfer);
+    });
   }
 
-  // Fallback real-time MediaRecorder export (used only if WebCodecs is unavailable)
+  // Fallback real-time MediaRecorder export (used only if WebCodecs/Worker is unavailable)
   async function runMediaRecorderFallback() {
     state.exportPrevLoop = state.loop;
     state.exportPrevMuted = state.muted;
@@ -948,22 +842,25 @@
     els.exportWebmBtn.disabled = true;
     els.exportPngBtn.disabled = true;
     const dur = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
-    updateExportUI(0, dur, "INITIALIZING FAST EXPORT...");
+    updateExportUI(0, dur, "INITIALIZING WORKER EXPORT...");
 
     try {
-      if (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") {
-        await runWebCodecsExport(24, 0.75);
+      if (canUseWorkerMediabunnyExport()) {
+        await runWorkerMediabunnyExport();
       } else {
-        updateExportUI(0, dur, "WEBCODECS UNAVAILABLE — RECORDING...");
+        updateExportUI(0, dur, "WEBCODECS/WORKER UNAVAILABLE — RECORDING...");
         await runMediaRecorderFallback();
       }
     } catch (err) {
-      if (!state.exportCancelled) {
+      if (err && err.message === "EXPORT_CANCELLED_BY_USER") {
+        // User cancelled save picker
+      } else if (!state.exportCancelled) {
         showError(`EXPORT FAILED: ${err && err.message ? err.message : "UNKNOWN ERROR"}`);
       }
     } finally {
       state.isExporting = false;
       state.recorder = null;
+      activeExportWorker = null;
       els.exportModal.classList.add("hidden");
       els.recState.textContent = "IDLE";
       els.exportWebmBtn.disabled = false;
@@ -1152,6 +1049,9 @@
   els.cancelExportBtn.addEventListener("click", () => {
     state.exportCancelled = true;
     els.exportStatusText.textContent = "CANCELLING...";
+    if (activeExportWorker) {
+      activeExportWorker.postMessage({ type: "cancel" });
+    }
     finishFullExport();
   });
 
