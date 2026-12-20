@@ -564,4 +564,568 @@
         if (state.playing) {
           els.sourceVideo.play().catch(() => {});
         }
-        resolve(tru
+        resolve(true);
+      };
+
+      function cleanup() {
+        els.sourceVideo.removeEventListener("error", onError);
+        els.sourceVideo.removeEventListener("loadedmetadata", onMeta);
+      }
+
+      els.sourceVideo.addEventListener("error", onError);
+      els.sourceVideo.addEventListener("loadedmetadata", onMeta);
+      els.sourceVideo.load();
+    });
+  }
+
+  function loadImageFile(file, slot) {
+    if (!file || !file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        if (slot === "A") {
+          state.imgA = img;
+          els.slotAName.textContent = file.name.slice(0, 14).toUpperCase();
+          drawThumb(els.thumbA, img);
+          uploadImageTexture(1, img);
+        } else {
+          state.imgB = img;
+          els.slotBName.textContent = file.name.slice(0, 14).toUpperCase();
+          drawThumb(els.thumbB, img);
+          uploadImageTexture(2, img);
+        }
+      };
+      img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  // Fast offline export: avoids per-frame GOP re-seeking by using linear decode
+  // when possible, pauses background rAF rendering, and pipelines VideoEncoder.
+  async function runWebCodecsExport(fps = 24, scale = 0.75) {
+    const { Muxer, ArrayBufferTarget } = await import(
+      "https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs"
+    );
+
+    const srcW = els.outputCanvas.width;
+    const srcH = els.outputCanvas.height;
+    const w = Math.max(2, Math.round(srcW * scale) & ~1);
+    const h = Math.max(2, Math.round(srcH * scale) & ~1);
+
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = w;
+    exportCanvas.height = h;
+    const exportCtx = exportCanvas.getContext("2d");
+
+    const duration = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
+    const totalFrames = Math.max(1, Math.ceil(duration * fps));
+    const frameDurUs = Math.round(1_000_000 / fps);
+
+    const target = new ArrayBufferTarget();
+    const muxer = new Muxer({
+      target,
+      video: {
+        codec: "V_VP9",
+        width: w,
+        height: h,
+        frameRate: fps,
+      },
+    });
+
+    let encodeError = null;
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (err) => {
+        encodeError = err;
+      },
+    });
+
+    const configs = [
+      {
+        codec: "vp09.00.10.08",
+        width: w,
+        height: h,
+        bitrate: 2_500_000,
+        framerate: fps,
+        hardwareAcceleration: "prefer-hardware",
+      },
+      {
+        codec: "vp8",
+        width: w,
+        height: h,
+        bitrate: 2_500_000,
+        framerate: fps,
+        hardwareAcceleration: "prefer-hardware",
+      },
+    ];
+
+    let chosen = null;
+    for (const cfg of configs) {
+      try {
+        const res = await VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) {
+          chosen = cfg;
+          break;
+        }
+      } catch {}
+    }
+    if (!chosen) {
+      throw new Error("NO SUPPORTED WEBCODECS VP9/VP8 ENCODER IN THIS BROWSER.");
+    }
+    encoder.configure(chosen);
+
+    const prevPlaying = state.playing;
+    const prevLoop = state.loop;
+    const prevMuted = state.muted;
+    const prevRate = els.sourceVideo.playbackRate;
+
+    state.playing = false;
+    els.playPauseBtn.textContent = "PLAY";
+    if (state.sourceMode === "video") {
+      els.sourceVideo.pause();
+      els.sourceVideo.loop = false;
+      els.sourceVideo.muted = true;
+    }
+
+    const encodeCurrentCanvas = async (frameIndex, timestampSec) => {
+      renderComposite();
+      exportCtx.drawImage(els.outputCanvas, 0, 0, w, h);
+
+      const frame = new VideoFrame(exportCanvas, {
+        timestamp: frameIndex * frameDurUs,
+        duration: frameDurUs,
+      });
+
+      while (encoder.encodeQueueSize > 16 && !state.exportCancelled && !encodeError) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+
+      encoder.encode(frame, { keyFrame: frameIndex % (fps * 2) === 0 });
+      frame.close();
+
+      if (frameIndex % 8 === 0 || frameIndex === totalFrames - 1) {
+        updateExportUI(timestampSec, duration, `ENCODING ${frameIndex + 1} / ${totalFrames}`);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    };
+
+    try {
+      if (state.sourceMode === "demo") {
+        for (let i = 0; i < totalFrames; i++) {
+          if (state.exportCancelled || encodeError) break;
+          const t = Math.min(duration, i / fps);
+          state.demoTime = t;
+          renderDemoFrame(t);
+          await encodeCurrentCanvas(i, t);
+        }
+      } else if (typeof els.sourceVideo.requestVideoFrameCallback === "function") {
+        // Linear decode pass: avoids expensive GOP keyframe re-seeking on long videos
+        els.sourceVideo.currentTime = 0;
+        await new Promise((resolve) => {
+          const onSeeked = () => {
+            els.sourceVideo.removeEventListener("seeked", onSeeked);
+            resolve();
+          };
+          els.sourceVideo.addEventListener("seeked", onSeeked);
+          setTimeout(resolve, 500);
+        });
+
+        let frameIdx = 0;
+        let nextTargetTime = 0;
+        let done = false;
+
+        await els.sourceVideo.play().catch(() => {});
+
+        await new Promise((resolve) => {
+          const onEnded = () => {
+            done = true;
+            resolve();
+          };
+          els.sourceVideo.addEventListener("ended", onEnded, { once: true });
+
+          const onFrame = async (_now, metadata) => {
+            if (state.exportCancelled || encodeError || done) {
+              resolve();
+              return;
+            }
+            const mediaTime = metadata && typeof metadata.mediaTime === "number"
+              ? metadata.mediaTime
+              : els.sourceVideo.currentTime;
+
+            while (mediaTime >= nextTargetTime && frameIdx < totalFrames && !state.exportCancelled) {
+              await encodeCurrentCanvas(frameIdx, nextTargetTime);
+              frameIdx++;
+              nextTargetTime = frameIdx / fps;
+            }
+
+            if (frameIdx >= totalFrames || els.sourceVideo.ended) {
+              done = true;
+              resolve();
+              return;
+            }
+            els.sourceVideo.requestVideoFrameCallback(onFrame);
+          };
+
+          els.sourceVideo.requestVideoFrameCallback(onFrame);
+        });
+      } else {
+        // Fallback seek loop if requestVideoFrameCallback is unavailable
+        for (let i = 0; i < totalFrames; i++) {
+          if (state.exportCancelled || encodeError) break;
+          const t = Math.min(duration, i / fps);
+          await new Promise((resolve) => {
+            const onSeeked = () => {
+              els.sourceVideo.removeEventListener("seeked", onSeeked);
+              resolve();
+            };
+            els.sourceVideo.addEventListener("seeked", onSeeked);
+            els.sourceVideo.currentTime = t;
+          });
+          await encodeCurrentCanvas(i, t);
+        }
+      }
+
+      if (encodeError) throw encodeError;
+
+      if (!state.exportCancelled) {
+        updateExportUI(duration, duration, "FINALIZING WEBM...");
+        await encoder.flush();
+        muxer.finalize();
+
+        const blob = new Blob([target.buffer], { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `mask-01-export-${w}x${h}-${fps}fps-${Date.now()}.webm`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } finally {
+      try {
+        els.sourceVideo.pause();
+        els.sourceVideo.playbackRate = prevRate;
+        els.sourceVideo.loop = prevLoop;
+        els.sourceVideo.muted = prevMuted;
+      } catch {}
+      try {
+        encoder.close();
+      } catch {}
+      state.loop = prevLoop;
+      state.muted = prevMuted;
+      state.playing = prevPlaying;
+      els.playPauseBtn.textContent = state.playing ? "PAUSE" : "PLAY";
+      if (state.playing && state.sourceMode === "video") {
+        els.sourceVideo.play().catch(() => {});
+      }
+    }
+  }
+
+  // Fallback real-time MediaRecorder export (used only if WebCodecs is unavailable)
+  async function runMediaRecorderFallback() {
+    state.exportPrevLoop = state.loop;
+    state.exportPrevMuted = state.muted;
+
+    if (state.sourceMode === "video") {
+      els.sourceVideo.loop = false;
+      els.sourceVideo.muted = false;
+      els.sourceVideo.currentTime = 0;
+      await new Promise((resolve) => {
+        const onSeeked = () => {
+          els.sourceVideo.removeEventListener("seeked", onSeeked);
+          resolve();
+        };
+        els.sourceVideo.addEventListener("seeked", onSeeked);
+        setTimeout(resolve, 400);
+      });
+    } else {
+      state.demoTime = 0;
+      renderDemoFrame(0);
+    }
+
+    renderComposite();
+
+    const canvasStream = els.outputCanvas.captureStream(30);
+    if (state.sourceMode === "video" && els.sourceVideo.captureStream) {
+      try {
+        const vidStream = els.sourceVideo.captureStream();
+        vidStream.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
+      } catch {}
+    }
+
+    const mimeTypes = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+    const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+
+    state.recordedChunks = [];
+    const recorder = new MediaRecorder(canvasStream, mimeType ? { mimeType } : undefined);
+    state.recorder = recorder;
+
+    await new Promise((resolve) => {
+      const onVideoEnded = () => finishFullExport();
+      if (state.sourceMode === "video") {
+        els.sourceVideo.addEventListener("ended", onVideoEnded, { once: true });
+      }
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        if (state.sourceMode === "video") {
+          els.sourceVideo.removeEventListener("ended", onVideoEnded);
+          els.sourceVideo.loop = state.exportPrevLoop;
+          els.sourceVideo.muted = state.exportPrevMuted;
+        }
+        if (!state.exportCancelled && state.recordedChunks.length > 0) {
+          const blob = new Blob(state.recordedChunks, { type: "video/webm" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `mask-01-full-${Date.now()}.webm`;
+          a.click();
+          URL.revokeObjectURL(url);
+        }
+        resolve();
+      };
+
+      recorder.start(250);
+      state.playing = true;
+      els.playPauseBtn.textContent = "PAUSE";
+      if (state.sourceMode === "video") {
+        els.sourceVideo.play().catch(() => {
+          showError("PLAYBACK BLOCKED BY BROWSER. CLICK PLAY TO START, THEN EXPORT.");
+          state.exportCancelled = true;
+          finishFullExport();
+        });
+      }
+    });
+  }
+
+  // Full-Video Export with Loading Screen Overlay
+  async function startFullVideoExport() {
+    if (state.isExporting) return;
+
+    state.exportCancelled = false;
+    state.isExporting = true;
+
+    els.exportModal.classList.remove("hidden");
+    els.recState.textContent = "EXPORTING";
+    els.exportWebmBtn.disabled = true;
+    els.exportPngBtn.disabled = true;
+    const dur = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
+    updateExportUI(0, dur, "INITIALIZING FAST EXPORT...");
+
+    try {
+      if (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") {
+        await runWebCodecsExport(24, 0.75);
+      } else {
+        updateExportUI(0, dur, "WEBCODECS UNAVAILABLE — RECORDING...");
+        await runMediaRecorderFallback();
+      }
+    } catch (err) {
+      if (!state.exportCancelled) {
+        showError(`EXPORT FAILED: ${err && err.message ? err.message : "UNKNOWN ERROR"}`);
+      }
+    } finally {
+      state.isExporting = false;
+      state.recorder = null;
+      els.exportModal.classList.add("hidden");
+      els.recState.textContent = "IDLE";
+      els.exportWebmBtn.disabled = false;
+      els.exportPngBtn.disabled = false;
+    }
+  }
+
+  // Bind UI Events
+  els.dismissBannerBtn.addEventListener("click", clearError);
+  els.toggleSrcBtn.addEventListener("click", () => {
+    els.customSrcDrawer.classList.toggle("hidden");
+  });
+  els.resetSrcBtn.addEventListener("click", () => {
+    loadVideoSource(DEFAULT_VIDEO_SRC, false);
+  });
+
+  els.videoFileInput.addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    loadVideoSource(url, true);
+  });
+
+  els.loadUrlBtn.addEventListener("click", () => {
+    const url = els.videoUrlInput.value.trim();
+    if (url) loadVideoSource(url, true);
+  });
+
+  els.playPauseBtn.addEventListener("click", () => {
+    state.playing = !state.playing;
+    els.playPauseBtn.textContent = state.playing ? "PAUSE" : "PLAY";
+    if (state.sourceMode === "video") {
+      if (state.playing) els.sourceVideo.play().catch(() => {});
+      else els.sourceVideo.pause();
+    }
+  });
+
+  els.loopBtn.addEventListener("click", () => {
+    state.loop = !state.loop;
+    els.loopBtn.textContent = state.loop ? "LOOP: ON" : "LOOP: OFF";
+    els.loopBtn.classList.toggle("active", state.loop);
+    els.sourceVideo.loop = state.loop;
+  });
+
+  els.muteBtn.addEventListener("click", () => {
+    state.muted = !state.muted;
+    els.muteBtn.textContent = state.muted ? "AUDIO: OFF" : "AUDIO: ON";
+    els.sourceVideo.muted = state.muted;
+  });
+
+  els.scrubber.addEventListener("input", () => {
+    const frac = Number(els.scrubber.value) / 1000;
+    if (state.sourceMode === "demo") {
+      state.demoTime = frac * state.demoDuration;
+    } else if (els.sourceVideo.duration) {
+      els.sourceVideo.currentTime = frac * els.sourceVideo.duration;
+    }
+  });
+
+  els.swapBtn.addEventListener("click", () => {
+    const tmpImg = state.imgA;
+    state.imgA = state.imgB;
+    state.imgB = tmpImg;
+    const tmpName = els.slotAName.textContent;
+    els.slotAName.textContent = els.slotBName.textContent;
+    els.slotBName.textContent = tmpName;
+    drawThumb(els.thumbA, state.imgA);
+    drawThumb(els.thumbB, state.imgB);
+    uploadImageTexture(1, state.imgA);
+    uploadImageTexture(2, state.imgB);
+  });
+
+  document.querySelectorAll("[data-upload]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const slot = btn.dataset.upload;
+      (slot === "A" ? els.fileA : els.fileB).click();
+    });
+  });
+
+  els.fileA.addEventListener("change", (e) => loadImageFile(e.target.files[0], "A"));
+  els.fileB.addEventListener("change", (e) => loadImageFile(e.target.files[0], "B"));
+
+  [els.slotA, els.slotB].forEach((card) => {
+    const slot = card.dataset.slot;
+    card.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      card.classList.add("dragover");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("dragover"));
+    card.addEventListener("drop", (e) => {
+      e.preventDefault();
+      card.classList.remove("dragover");
+      loadImageFile(e.dataTransfer.files[0], slot);
+    });
+    card.addEventListener("paste", (e) => {
+      const item = Array.from(e.clipboardData.items).find((it) => it.type.startsWith("image/"));
+      if (item) loadImageFile(item.getAsFile(), slot);
+    });
+  });
+
+  document.querySelectorAll("[data-paste]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const slot = btn.dataset.paste;
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            loadImageFile(new File([blob], "clipboard.png", { type: imgType }), slot);
+            return;
+          }
+        }
+      } catch {
+        showError("CLIPBOARD PASTE UNAVAILABLE. FOCUS THE SLOT AND PRESS CTRL+V / CMD+V.");
+      }
+    });
+  });
+
+  // Mask & Transform Controls
+  els.invertBtn.addEventListener("click", () => {
+    state.invert = !state.invert;
+    els.invertBtn.textContent = state.invert ? "INVERT: ON" : "INVERT: OFF";
+  });
+
+  els.threshold.addEventListener("input", () => {
+    state.threshold = Number(els.threshold.value);
+    els.valThreshold.textContent = state.threshold.toFixed(2);
+  });
+
+  els.softness.addEventListener("input", () => {
+    state.softness = Number(els.softness.value);
+    els.valSoftness.textContent = state.softness.toFixed(2);
+  });
+
+  els.fitMode.addEventListener("change", () => {
+    state.fitMode = els.fitMode.value;
+  });
+
+  function bindTransform(prefix, layerObj) {
+    const sc = els[`scale${prefix}`];
+    const vSc = els[`valScale${prefix}`];
+    const ox = els[`offX${prefix}`];
+    const vOx = els[`valOffX${prefix}`];
+    const oy = els[`offY${prefix}`];
+    const vOy = els[`valOffY${prefix}`];
+
+    sc.addEventListener("input", () => {
+      layerObj.scale = Number(sc.value);
+      vSc.textContent = `${layerObj.scale.toFixed(2)}×`;
+    });
+    ox.addEventListener("input", () => {
+      layerObj.offX = Number(ox.value);
+      vOx.textContent = layerObj.offX.toFixed(2);
+    });
+    oy.addEventListener("input", () => {
+      layerObj.offY = Number(oy.value);
+      vOy.textContent = layerObj.offY.toFixed(2);
+    });
+    els[`reset${prefix}Btn`].addEventListener("click", () => {
+      layerObj.scale = 1;
+      layerObj.offX = 0;
+      layerObj.offY = 0;
+      sc.value = 1;
+      ox.value = 0;
+      oy.value = 0;
+      vSc.textContent = "1.00×";
+      vOx.textContent = "0.00";
+      vOy.textContent = "0.00";
+    });
+  }
+
+  bindTransform("A", state.layerA);
+  bindTransform("B", state.layerB);
+
+  // PNG Frame Export
+  els.exportPngBtn.addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.download = `mask-01-frame-${Date.now()}.png`;
+    a.href = els.outputCanvas.toDataURL("image/png");
+    a.click();
+  });
+
+  // Full-Video Export Buttons
+  els.exportWebmBtn.addEventListener("click", startFullVideoExport);
+  els.cancelExportBtn.addEventListener("click", () => {
+    state.exportCancelled = true;
+    els.exportStatusText.textContent = "CANCELLING...";
+    finishFullExport();
+  });
+
+  // Boot
+  initWebGL();
+  state.imgA = createProceduralImage("A");
+  state.imgB = createProceduralImage("B");
+  drawThumb(els.thumbA, state.imgA);
+  drawThumb(els.thumbB, state.imgB);
+  uploadImageTexture(1, state.imgA);
+  uploadImageTexture(2, state.imgB);
+  loadVideoSource(DEFAULT_VIDEO_SRC, false);
+  requestAnimationFrame(tick);
+})();
