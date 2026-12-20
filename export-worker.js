@@ -403,7 +403,9 @@ async function runExport(msg) {
             let frame = null;
             try {
               if (cancelled || halted) break;
-              const ts = Math.max(0, sample.timestamp);
+              // Frames before t=0 (edit-list pre-roll) are never shown; the muxer rejects negative times.
+              if (!(sample.timestamp >= 0)) continue; // finally{} below still closes the sample
+              const ts = sample.timestamp;
               const dur = sample.duration > 0 ? sample.duration : fallbackDur;
 
               frame = sample.toVideoFrame();
@@ -433,6 +435,9 @@ async function runExport(msg) {
       let first = true;
       for await (const packet of audioSink.packets()) {
         if (cancelled || halted) break;
+        // AAC/MP4 audio usually starts with a priming packet at a slightly negative time (~-0.02s).
+        // It's pre-roll that players discard anyway, and the muxer throws on negative timestamps.
+        if (!(packet.timestamp >= 0)) continue;
         // Keep audio from racing far ahead of video so the muxer stays interleaved.
         while (!cancelled && !halted && !videoDone && packet.timestamp > videoTs + AUDIO_LEAD_SECONDS) {
           await sleep(10);
