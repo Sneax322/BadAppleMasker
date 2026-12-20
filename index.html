@@ -218,12 +218,35 @@
             <span id="recState" class="micro-label">IDLE</span>
           </div>
           <div class="export-buttons">
-            <button id="exportWebmBtn" class="btn btn-primary" type="button">REC WEBM</button>
+            <button id="exportWebmBtn" class="btn btn-primary" type="button">EXPORT VIDEO</button>
             <button id="exportPngBtn" class="btn" type="button">SAVE PNG</button>
           </div>
         </div>
       </aside>
     </main>
+  </div>
+
+  <!-- Full-Video Export Loading Overlay -->
+  <div id="exportModal" class="export-modal hidden" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+    <div class="export-dialog">
+      <div class="export-head">
+        <span id="exportTitle" class="brand-mark">EXPORTING VIDEO</span>
+        <span id="exportPct" class="mono-val">0%</span>
+      </div>
+      <div class="progress-track">
+        <div id="exportProgressBar" class="progress-fill"></div>
+      </div>
+      <div class="export-meta">
+        <span id="exportTimeText">00:00.00 / 00:00.00</span>
+        <span id="exportStatusText">RENDERING STREAM...</span>
+      </div>
+      <div class="export-dialog-note">
+        Keep this tab open while recording the full video from 00:00.00 to the end. Audio is captured automatically when supported by your browser.
+      </div>
+      <div class="export-dialog-actions">
+        <button id="cancelExportBtn" class="btn" type="button">CANCEL</button>
+      </div>
+    </div>
   </div>
 
   <!-- Hidden source video & fallback demo canvas -->

@@ -437,6 +437,71 @@ input[type="range"]::-moz-range-thumb {
   gap: 8px;
 }
 
+/* Export Loading Modal */
+.export-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 8, 8, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 100;
+}
+
+.export-dialog {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.export-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+}
+
+.progress-track {
+  width: 100%;
+  height: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--fg);
+  transition: width 0.1s linear;
+}
+
+.export-meta {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.export-dialog-note {
+  font-size: 11px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.export-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 /* Mobile 375px Polish */
 @media (max-width: 820px) {
   .workbench {

@@ -9,16 +9,16 @@ A local, client-side web workbench inspired by industrial hardware interfaces th
 - **Dual-Tone Validation:** Optional custom video uploads (file or URL) are checked locally across multiple frames in `STRICT` or `LENIENT` mode to reject non-monochrome videos.
 - **Dual Patch Bays:** Drag-and-drop, file upload, clipboard paste, and instant `SWAP A ⇄ B`.
 - **Precision Controls:** Threshold, edge softness, invert mask, fit mode (`cover` / `contain`), and per-layer scale/offset transforms.
-- **Transport & Export:** Play/pause, loop, audio toggle, timeline scrubber, PNG frame snapshot, and local WebM export (`MediaRecorder` + `captureStream`) with audio passthrough when available.
+- **Full-Video Export with Loading Screen:** Clicking **EXPORT VIDEO** rewinds to `00:00.00`, opens a progress overlay showing percentage and timecode, records the entire video with audio passthrough (when supported), and downloads a `.webm` file automatically upon completion. Also supports instant **SAVE PNG** frame capture.
 - **Responsive Layout:** Asymmetric desktop workbench that stacks cleanly down to `375px` mobile viewports.
 
 ## Project Structure
 
 ```text
 mask-01/
-├── index.html      # Main workbench markup
+├── index.html      # Main workbench markup + export loading modal
 ├── styles.css      # Monochrome industrial hardware stylesheet
-├── app.js          # WebGL shader pipeline, validation, and export logic
+├── app.js          # WebGL shader pipeline, validation, and full-video export
 ├── README.md       # Project documentation
 ├── .gitignore      # Standard ignores
 └── assets/         # Optional local media directory

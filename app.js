@@ -19,7 +19,10 @@
     layerB: { scale: 1, offX: 0, offY: 0 },
     recorder: null,
     recordedChunks: [],
-    isRecording: false,
+    isExporting: false,
+    exportCancelled: false,
+    exportPrevLoop: true,
+    exportPrevMuted: false,
     imgA: null,
     imgB: null,
     gl: null,
@@ -84,6 +87,12 @@
     exportWebmBtn: document.getElementById("exportWebmBtn"),
     exportPngBtn: document.getElementById("exportPngBtn"),
     recState: document.getElementById("recState"),
+    exportModal: document.getElementById("exportModal"),
+    exportPct: document.getElementById("exportPct"),
+    exportProgressBar: document.getElementById("exportProgressBar"),
+    exportTimeText: document.getElementById("exportTimeText"),
+    exportStatusText: document.getElementById("exportStatusText"),
+    cancelExportBtn: document.getElementById("cancelExportBtn"),
   };
 
   const demoCtx = els.demoCanvas.getContext("2d");
@@ -178,31 +187,26 @@
     demoCtx.translate(cx, cy);
     demoCtx.rotate(t * 1.15);
 
-    // Outer circle
     demoCtx.beginPath();
     demoCtx.arc(0, 0, r, 0, Math.PI * 2);
     demoCtx.fillStyle = "#000000";
     demoCtx.fill();
 
-    // Right half white
     demoCtx.beginPath();
     demoCtx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2);
     demoCtx.fillStyle = "#ffffff";
     demoCtx.fill();
 
-    // Top inner black
     demoCtx.beginPath();
     demoCtx.arc(0, -r / 2, r / 2, 0, Math.PI * 2);
     demoCtx.fillStyle = "#000000";
     demoCtx.fill();
 
-    // Bottom inner white
     demoCtx.beginPath();
     demoCtx.arc(0, r / 2, r / 2, 0, Math.PI * 2);
     demoCtx.fillStyle = "#ffffff";
     demoCtx.fill();
 
-    // Dots
     demoCtx.beginPath();
     demoCtx.arc(0, -r / 2, r * 0.14, 0, Math.PI * 2);
     demoCtx.fillStyle = "#ffffff";
@@ -215,7 +219,6 @@
 
     demoCtx.restore();
 
-    // Orbiting silhouette bars
     for (let i = 0; i < 6; i++) {
       const ang = t * 0.7 + (i * Math.PI) / 3;
       const dist = r * 1.28;
@@ -317,7 +320,7 @@
       uniform float u_threshold;
       uniform float u_softness;
       uniform float u_invert;
-      uniform float u_fitMode; // 0 = cover, 1 = contain
+      uniform float u_fitMode;
       uniform vec2 u_res;
       uniform vec2 u_resA;
       uniform vec2 u_resB;
@@ -332,14 +335,12 @@
         float iAspect = max(0.001, imgRes.x / imgRes.y);
         vec2 ratio = vec2(1.0);
         if (u_fitMode < 0.5) {
-          // cover
           if (cAspect > iAspect) {
             ratio.y = iAspect / cAspect;
           } else {
             ratio.x = cAspect / iAspect;
           }
         } else {
-          // contain
           if (cAspect > iAspect) {
             ratio.x = cAspect / iAspect;
           } else {
@@ -463,15 +464,40 @@
     }
   }
 
+  function updateExportUI(current, duration, statusText) {
+    const safeDur = Math.max(0.01, duration);
+    const pct = Math.min(100, Math.max(0, (current / safeDur) * 100));
+    els.exportPct.textContent = `${Math.round(pct)}%`;
+    els.exportProgressBar.style.width = `${pct.toFixed(1)}%`;
+    els.exportTimeText.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
+    if (statusText) els.exportStatusText.textContent = statusText;
+  }
+
+  function finishFullExport() {
+    if (state.recorder && state.recorder.state === "recording") {
+      els.exportStatusText.textContent = "FINALIZING FILE...";
+      state.recorder.stop();
+    }
+  }
+
   function tick(ts) {
     if (!state.lastFrameTs) state.lastFrameTs = ts;
     const dt = (ts - state.lastFrameTs) / 1000;
     state.lastFrameTs = ts;
 
     if (state.sourceMode === "demo") {
-      if (state.playing) {
+      if (state.playing || state.isExporting) {
         state.demoTime += dt;
         if (state.demoTime >= state.demoDuration) {
+          if (state.isExporting) {
+            state.demoTime = state.demoDuration;
+            renderDemoFrame(state.demoTime);
+            renderComposite();
+            updateExportUI(state.demoDuration, state.demoDuration, "FINALIZING FILE...");
+            finishFullExport();
+            requestAnimationFrame(tick);
+            return;
+          }
           state.demoTime = state.loop ? state.demoTime % state.demoDuration : state.demoDuration;
           if (!state.loop) state.playing = false;
         }
@@ -479,10 +505,16 @@
       renderDemoFrame(state.demoTime);
       els.timecode.textContent = `${formatTime(state.demoTime)} / ${formatTime(state.demoDuration)}`;
       els.scrubber.value = Math.round((state.demoTime / state.demoDuration) * 1000);
+      if (state.isExporting) {
+        updateExportUI(state.demoTime, state.demoDuration, "RECORDING DEMO STREAM...");
+      }
     } else if (els.sourceVideo.readyState >= 2) {
       const dur = els.sourceVideo.duration || 1;
       els.timecode.textContent = `${formatTime(els.sourceVideo.currentTime)} / ${formatTime(dur)}`;
       els.scrubber.value = Math.round((els.sourceVideo.currentTime / dur) * 1000);
+      if (state.isExporting) {
+        updateExportUI(els.sourceVideo.currentTime, dur, "RECORDING FULL VIDEO...");
+      }
     }
 
     renderComposite();
@@ -567,6 +599,112 @@
       img.src = e.target.result;
     };
     reader.readAsDataURL(file);
+  }
+
+  // Full-Video Export with Loading Screen Overlay
+  async function startFullVideoExport() {
+    if (state.isExporting) return;
+
+    state.exportCancelled = false;
+    state.isExporting = true;
+    state.exportPrevLoop = state.loop;
+    state.exportPrevMuted = state.muted;
+
+    els.exportModal.classList.remove("hidden");
+    els.recState.textContent = "EXPORTING";
+    els.exportWebmBtn.disabled = true;
+    els.exportPngBtn.disabled = true;
+    updateExportUI(0, state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration, "PREPARING EXPORT...");
+
+    // Reset playback to start without looping
+    if (state.sourceMode === "video") {
+      els.sourceVideo.loop = false;
+      els.sourceVideo.muted = false;
+      els.sourceVideo.currentTime = 0;
+      await new Promise((resolve) => {
+        const onSeeked = () => {
+          els.sourceVideo.removeEventListener("seeked", onSeeked);
+          resolve();
+        };
+        els.sourceVideo.addEventListener("seeked", onSeeked);
+        setTimeout(resolve, 400);
+      });
+    } else {
+      state.demoTime = 0;
+      renderDemoFrame(0);
+    }
+
+    renderComposite();
+
+    const canvasStream = els.outputCanvas.captureStream(30);
+    if (state.sourceMode === "video" && els.sourceVideo.captureStream) {
+      try {
+        const vidStream = els.sourceVideo.captureStream();
+        vidStream.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
+      } catch {
+        // Proceed without audio track if browser restricts captureStream on source
+      }
+    }
+
+    const mimeTypes = [
+      "video/webm;codecs=vp9,opus",
+      "video/webm;codecs=vp8,opus",
+      "video/webm",
+    ];
+    const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+
+    state.recordedChunks = [];
+    const recorder = new MediaRecorder(canvasStream, mimeType ? { mimeType } : undefined);
+    state.recorder = recorder;
+
+    const onVideoEnded = () => {
+      finishFullExport();
+    };
+
+    if (state.sourceMode === "video") {
+      els.sourceVideo.addEventListener("ended", onVideoEnded, { once: true });
+    }
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
+    };
+
+    recorder.onstop = () => {
+      if (state.sourceMode === "video") {
+        els.sourceVideo.removeEventListener("ended", onVideoEnded);
+        els.sourceVideo.loop = state.exportPrevLoop;
+        els.sourceVideo.muted = state.exportPrevMuted;
+      }
+
+      if (!state.exportCancelled && state.recordedChunks.length > 0) {
+        const blob = new Blob(state.recordedChunks, { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `mask-01-full-${Date.now()}.webm`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
+      state.isExporting = false;
+      state.recorder = null;
+      els.exportModal.classList.add("hidden");
+      els.recState.textContent = "IDLE";
+      els.exportWebmBtn.disabled = false;
+      els.exportPngBtn.disabled = false;
+    };
+
+    recorder.start(250);
+    state.playing = true;
+    els.playPauseBtn.textContent = "PAUSE";
+
+    if (state.sourceMode === "video") {
+      els.sourceVideo.play().catch(() => {
+        showError("PLAYBACK BLOCKED BY BROWSER. CLICK PLAY TO START, THEN EXPORT.");
+        state.exportCancelled = true;
+        finishFullExport();
+      });
+    }
   }
 
   // Bind UI Events
@@ -745,48 +883,12 @@
     a.click();
   });
 
-  // WebM Export with optional audio passthrough
-  els.exportWebmBtn.addEventListener("click", () => {
-    if (state.isRecording && state.recorder) {
-      state.recorder.stop();
-      return;
-    }
-
-    const canvasStream = els.outputCanvas.captureStream(30);
-    if (state.sourceMode === "video" && els.sourceVideo.captureStream) {
-      const vidStream = els.sourceVideo.captureStream();
-      vidStream.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
-    }
-
-    const mimeTypes = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
-    const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
-
-    state.recordedChunks = [];
-    const recorder = new MediaRecorder(canvasStream, mimeType ? { mimeType } : undefined);
-    state.recorder = recorder;
-    state.isRecording = true;
-
-    els.exportWebmBtn.textContent = "STOP REC";
-    els.recState.textContent = "RECORDING";
-
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
-    };
-
-    recorder.onstop = () => {
-      const blob = new Blob(state.recordedChunks, { type: "video/webm" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `mask-01-export-${Date.now()}.webm`;
-      a.click();
-      URL.revokeObjectURL(url);
-      state.isRecording = false;
-      els.exportWebmBtn.textContent = "REC WEBM";
-      els.recState.textContent = "IDLE";
-    };
-
-    recorder.start();
+  // Full-Video Export Buttons
+  els.exportWebmBtn.addEventListener("click", startFullVideoExport);
+  els.cancelExportBtn.addEventListener("click", () => {
+    state.exportCancelled = true;
+    els.exportStatusText.textContent = "CANCELLING...";
+    finishFullExport();
   });
 
   // Boot
