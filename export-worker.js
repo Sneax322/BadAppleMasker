@@ -1,4 +1,8 @@
-// MASK // 01 — Dedicated Export Web Worker (OffscreenCanvas + WebCodecs + Mediabunny)
+// MASK // 01 — Export Worker
+// Everything heavy happens here, off the main thread:
+//   demux → decode → WebGL composite (OffscreenCanvas) → H.264 encode → MP4 mux → disk
+// Audio is remuxed as-is (no re-encode). Video is always re-encoded because every
+// frame goes through the mask shader.
 import {
   Input,
   ALL_FORMATS,
@@ -9,173 +13,207 @@ import {
   StreamTarget,
   BufferTarget,
   CanvasSource,
+  VideoSampleSink,
   EncodedPacketSink,
   EncodedAudioPacketSource,
-  VideoSampleSink,
-} from "https://cdn.jsdelivr.net/npm/mediabunny@1.17.1/dist/modules/mediabunny.mjs";
+  canEncodeVideo,
+} from "https://cdn.jsdelivr.net/npm/mediabunny@1.17.1/dist/bundles/mediabunny.min.mjs";
 
-const MAX_ENCODE_QUEUE = 12;
-const AVC_PROFILES = ["avc1.42E01E", "avc1.4D401F", "avc1.640028"];
+const PASSTHROUGH_AUDIO = ["aac", "mp3", "opus"];
+const AUDIO_LEAD_SECONDS = 1; // audio may run at most this far ahead of video (keeps mux interleaved, RAM bounded)
+const PROGRESS_INTERVAL_MS = 100;
+const STREAM_CHUNK_BYTES = 8 * 1024 * 1024;
 
+let running = false;
 let cancelled = false;
+let lastProgressAt = 0;
 
-function postProgress(current, total, status) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function postProgress(current, total, status, force = false) {
+  const now = performance.now();
+  if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+  lastProgressAt = now;
   const safeTotal = Math.max(0.01, total);
   const pct = Math.min(100, Math.max(0, (current / safeTotal) * 100));
+  self.postMessage({ type: "progress", current, total: safeTotal, pct, status });
+}
+
+function fail(err, code) {
   self.postMessage({
-    type: "progress",
-    current,
-    total: safeTotal,
-    pct,
-    status,
+    type: "error",
+    code: code || err?.code,
+    message: err && err.message ? err.message : "WORKER EXPORT FAILED.",
   });
 }
 
-function initOffscreenWebGL(canvas) {
-  const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: false }) ||
-    canvas.getContext("webgl", { preserveDrawingBuffer: false });
-  if (!gl) return null;
+class UnsupportedError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = "UNSUPPORTED";
+  }
+}
 
-  const vsSrc = `
-    attribute vec2 a_pos;
-    varying vec2 v_uv;
-    void main() {
-      v_uv = a_pos * 0.5 + 0.5;
-      gl_Position = vec4(a_pos, 0.0, 1.0);
+// ---------------------------------------------------------------------------
+// WebGL compositor. Static state (shader uniforms, image textures) is uploaded
+// once; only the mask texture is re-uploaded per frame.
+// ---------------------------------------------------------------------------
+const VS_SRC = `
+  attribute vec2 a_pos;
+  varying vec2 v_uv;
+  void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }
+`;
+
+const FS_SRC = `
+  precision mediump float;
+  varying vec2 v_uv;
+  uniform sampler2D u_mask;
+  uniform sampler2D u_imgA;
+  uniform sampler2D u_imgB;
+  uniform float u_threshold;
+  uniform float u_softness;
+  uniform float u_invert;
+  uniform float u_fitMode;
+  uniform vec2 u_res;
+  uniform vec2 u_resA;
+  uniform vec2 u_resB;
+  uniform float u_scaleA;
+  uniform vec2 u_offA;
+  uniform float u_scaleB;
+  uniform vec2 u_offB;
+
+  vec2 mapUv(vec2 uv, vec2 imgRes, float scale, vec2 offset) {
+    vec2 flipped = vec2(uv.x, 1.0 - uv.y);
+    float cAspect = u_res.x / u_res.y;
+    float iAspect = max(0.001, imgRes.x / imgRes.y);
+    vec2 ratio = vec2(1.0);
+    if (u_fitMode < 0.5) {
+      if (cAspect > iAspect) ratio.y = iAspect / cAspect;
+      else ratio.x = cAspect / iAspect;
+    } else {
+      if (cAspect > iAspect) ratio.x = cAspect / iAspect;
+      else ratio.y = iAspect / cAspect;
     }
-  `;
+    return (flipped - 0.5) * ratio / max(0.01, scale) + 0.5 - offset;
+  }
 
-  const fsSrc = `
-    precision mediump float;
-    varying vec2 v_uv;
-    uniform sampler2D u_mask;
-    uniform sampler2D u_imgA;
-    uniform sampler2D u_imgB;
-    uniform float u_threshold;
-    uniform float u_softness;
-    uniform float u_invert;
-    uniform float u_fitMode;
-    uniform vec2 u_res;
-    uniform vec2 u_resA;
-    uniform vec2 u_resB;
-    uniform float u_scaleA;
-    uniform vec2 u_offA;
-    uniform float u_scaleB;
-    uniform vec2 u_offB;
+  void main() {
+    vec2 maskUv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec3 mCol = texture2D(u_mask, maskUv).rgb;
+    float lum = dot(mCol, vec3(0.2126, 0.7152, 0.0722));
+    float low = max(0.0, u_threshold - u_softness);
+    float high = min(1.0, u_threshold + max(0.001, u_softness));
+    float t = smoothstep(low, high, lum);
+    if (u_invert > 0.5) t = 1.0 - t;
 
-    vec2 mapUv(vec2 uv, vec2 imgRes, float scale, vec2 offset) {
-      vec2 flipped = vec2(uv.x, 1.0 - uv.y);
-      float cAspect = u_res.x / u_res.y;
-      float iAspect = max(0.001, imgRes.x / imgRes.y);
-      vec2 ratio = vec2(1.0);
-      if (u_fitMode < 0.5) {
-        if (cAspect > iAspect) ratio.y = iAspect / cAspect;
-        else ratio.x = cAspect / iAspect;
-      } else {
-        if (cAspect > iAspect) ratio.x = cAspect / iAspect;
-        else ratio.y = iAspect / cAspect;
+    vec2 uvA = mapUv(v_uv, u_resA, u_scaleA, u_offA);
+    vec2 uvB = mapUv(v_uv, u_resB, u_scaleB, u_offB);
+
+    vec4 colA = (uvA.x < 0.0 || uvA.x > 1.0 || uvA.y < 0.0 || uvA.y > 1.0)
+      ? vec4(0.0, 0.0, 0.0, 1.0)
+      : texture2D(u_imgA, uvA);
+    vec4 colB = (uvB.x < 0.0 || uvB.x > 1.0 || uvB.y < 0.0 || uvB.y > 1.0)
+      ? vec4(0.0, 0.0, 0.0, 1.0)
+      : texture2D(u_imgB, uvB);
+
+    gl_FragColor = mix(colA, colB, t);
+  }
+`;
+
+class Compositor {
+  constructor(canvas, w, h, params, bitmapA, bitmapB) {
+    // preserveDrawingBuffer: the canvas is captured by the encoder right after drawing.
+    const opts = { preserveDrawingBuffer: true, antialias: false };
+    const gl = canvas.getContext("webgl2", opts) || canvas.getContext("webgl", opts);
+    if (!gl) throw new UnsupportedError("OFFSCREEN WEBGL COMPOSITOR UNAVAILABLE.");
+    this.gl = gl;
+
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        throw new Error("SHADER COMPILE FAILED: " + gl.getShaderInfoLog(sh));
       }
-      return (flipped - 0.5) * ratio / max(0.01, scale) + 0.5 - offset;
+      return sh;
+    };
+
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VS_SRC));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FS_SRC));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error("SHADER LINK FAILED: " + gl.getProgramInfoLog(program));
     }
+    gl.useProgram(program);
+    gl.viewport(0, 0, w, h);
 
-    void main() {
-      vec2 maskUv = vec2(v_uv.x, 1.0 - v_uv.y);
-      vec3 mCol = texture2D(u_mask, maskUv).rgb;
-      float lum = dot(mCol, vec3(0.2126, 0.7152, 0.0722));
-      float low = max(0.0, u_threshold - u_softness);
-      float high = min(1.0, u_threshold + max(0.001, u_softness));
-      float t = smoothstep(low, high, lum);
-      if (u_invert > 0.5) t = 1.0 - t;
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(program, "a_pos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-      vec2 uvA = mapUv(v_uv, u_resA, u_scaleA, u_offA);
-      vec2 uvB = mapUv(v_uv, u_resB, u_scaleB, u_offB);
+    const makeTex = () => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return tex;
+    };
 
-      vec4 colA = (uvA.x < 0.0 || uvA.x > 1.0 || uvA.y < 0.0 || uvA.y > 1.0)
-        ? vec4(0.0, 0.0, 0.0, 1.0)
-        : texture2D(u_imgA, uvA);
-      vec4 colB = (uvB.x < 0.0 || uvB.x > 1.0 || uvB.y < 0.0 || uvB.y > 1.0)
-        ? vec4(0.0, 0.0, 0.0, 1.0)
-        : texture2D(u_imgB, uvB);
+    const u = (name) => gl.getUniformLocation(program, name);
 
-      gl_FragColor = mix(colA, colB, t);
-    }
-  `;
+    // Layer images: uploaded once, then the bitmaps are released.
+    this.maskTex = makeTex();
+    const texA = makeTex();
+    const texB = makeTex();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texA);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmapA);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texB);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmapB);
 
-  function compile(type, src) {
-    const sh = gl.createShader(type);
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    return sh;
+    gl.uniform1i(u("u_mask"), 0);
+    gl.uniform1i(u("u_imgA"), 1);
+    gl.uniform1i(u("u_imgB"), 2);
+    gl.uniform1f(u("u_threshold"), params.threshold);
+    gl.uniform1f(u("u_softness"), params.softness);
+    gl.uniform1f(u("u_invert"), params.invert ? 1 : 0);
+    gl.uniform1f(u("u_fitMode"), params.fitMode === "cover" ? 0 : 1);
+    gl.uniform2f(u("u_res"), w, h);
+    gl.uniform2f(u("u_resA"), bitmapA.width, bitmapA.height);
+    gl.uniform2f(u("u_resB"), bitmapB.width, bitmapB.height);
+    gl.uniform1f(u("u_scaleA"), params.layerA.scale);
+    gl.uniform2f(u("u_offA"), params.layerA.offX, params.layerA.offY);
+    gl.uniform1f(u("u_scaleB"), params.layerB.scale);
+    gl.uniform2f(u("u_offB"), params.layerB.offX, params.layerB.offY);
+
+    bitmapA.close();
+    bitmapB.close();
   }
 
-  const program = gl.createProgram();
-  gl.attachShader(program, compile(gl.VERTEX_SHADER, vsSrc));
-  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fsSrc));
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-
-  const buf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-
-  const loc = gl.getAttribLocation(program, "a_pos");
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
-  function makeTex() {
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    return tex;
+  /** maskSource: VideoFrame or OffscreenCanvas. Draws synchronously. */
+  render(maskSource) {
+    const gl = this.gl;
+    if (gl.isContextLost()) throw new Error("GPU CONTEXT LOST DURING EXPORT.");
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskSource);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
-
-  return {
-    gl,
-    program,
-    textures: {
-      mask: makeTex(),
-      imgA: makeTex(),
-      imgB: makeTex(),
-    },
-  };
 }
 
-function uploadTexture(gl, unit, tex, source) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-}
-
-function renderCompositeWorker(ctxBundle, maskSource, bitmapA, bitmapB, params, w, h) {
-  const { gl, program, textures } = ctxBundle;
-  gl.viewport(0, 0, w, h);
-  gl.useProgram(program);
-
-  uploadTexture(gl, 0, textures.mask, maskSource);
-  uploadTexture(gl, 1, textures.imgA, bitmapA);
-  uploadTexture(gl, 2, textures.imgB, bitmapB);
-
-  gl.uniform1i(gl.getUniformLocation(program, "u_mask"), 0);
-  gl.uniform1i(gl.getUniformLocation(program, "u_imgA"), 1);
-  gl.uniform1i(gl.getUniformLocation(program, "u_imgB"), 2);
-  gl.uniform1f(gl.getUniformLocation(program, "u_threshold"), params.threshold);
-  gl.uniform1f(gl.getUniformLocation(program, "u_softness"), params.softness);
-  gl.uniform1f(gl.getUniformLocation(program, "u_invert"), params.invert ? 1 : 0);
-  gl.uniform1f(gl.getUniformLocation(program, "u_fitMode"), params.fitMode === "cover" ? 0 : 1);
-  gl.uniform2f(gl.getUniformLocation(program, "u_res"), w, h);
-  gl.uniform2f(gl.getUniformLocation(program, "u_resA"), bitmapA.width, bitmapA.height);
-  gl.uniform2f(gl.getUniformLocation(program, "u_resB"), bitmapB.width, bitmapB.height);
-  gl.uniform1f(gl.getUniformLocation(program, "u_scaleA"), params.layerA.scale);
-  gl.uniform2f(gl.getUniformLocation(program, "u_offA"), params.layerA.offX, params.layerA.offY);
-  gl.uniform1f(gl.getUniformLocation(program, "u_scaleB"), params.layerB.scale);
-  gl.uniform2f(gl.getUniformLocation(program, "u_offB"), params.layerB.offX, params.layerB.offY);
-
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-}
-
+// ---------------------------------------------------------------------------
+// Demo source
+// ---------------------------------------------------------------------------
 function renderDemoFrameWorker(ctx, t, w, h) {
   const cx = w / 2;
   const cy = h / 2;
@@ -188,139 +226,48 @@ function renderDemoFrameWorker(ctx, t, w, h) {
   ctx.translate(cx, cy);
   ctx.rotate(t * 1.15);
 
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.fillStyle = "#000000";
-  ctx.fill();
+  const disc = (x, y, rad, color, a0 = 0, a1 = Math.PI * 2) => {
+    ctx.beginPath();
+    ctx.arc(x, y, rad, a0, a1);
+    ctx.fillStyle = color;
+    ctx.fill();
+  };
 
-  ctx.beginPath();
-  ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2);
-  ctx.fillStyle = "#ffffff";
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, -r / 2, r / 2, 0, Math.PI * 2);
-  ctx.fillStyle = "#000000";
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, r / 2, r / 2, 0, Math.PI * 2);
-  ctx.fillStyle = "#ffffff";
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, -r / 2, r * 0.14, 0, Math.PI * 2);
-  ctx.fillStyle = "#ffffff";
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, r / 2, r * 0.14, 0, Math.PI * 2);
-  ctx.fillStyle = "#000000";
-  ctx.fill();
+  disc(0, 0, r, "#000000");
+  disc(0, 0, r, "#ffffff", -Math.PI / 2, Math.PI / 2);
+  disc(0, -r / 2, r / 2, "#000000");
+  disc(0, r / 2, r / 2, "#ffffff");
+  disc(0, -r / 2, r * 0.14, "#ffffff");
+  disc(0, r / 2, r * 0.14, "#000000");
 
   ctx.restore();
 }
 
-async function pickAvcCodec(width, height, fps, bitrate) {
-  for (const codec of AVC_PROFILES) {
-    const cfg = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      hardwareAcceleration: "prefer-hardware",
-    };
+// ---------------------------------------------------------------------------
+// Encoder capability check. Mediabunny codec names are "avc"/"hevc"/... — NOT
+// WebCodecs strings like "avc1.42E01E" (those throw). Mediabunny builds the
+// right profile/level string itself from the resolution and bitrate.
+// ---------------------------------------------------------------------------
+async function pickHardwareAcceleration(width, height, bitrate) {
+  if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
+    throw new UnsupportedError("WEBCODECS VIDEOENCODER IS UNAVAILABLE IN THIS BROWSER.");
+  }
+  for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
     try {
-      const res = await VideoEncoder.isConfigSupported(cfg);
-      if (res.supported) return codec;
-    } catch {
-      // try next profile
-    }
-  }
-  return "avc";
-}
-
-const pendingAcks = new Map();
-let nextWriteId = 1;
-
-function createMainThreadStreamTarget() {
-  return new StreamTarget({
-    write: (chunk) => {
-      const id = nextWriteId++;
-      let payload;
-      let transfer = [];
-
-      if (chunk && chunk.data !== undefined) {
-        // Mediabunny chunk object ({ data, position?, type? })
-        const raw = chunk.data;
-        const copy = raw instanceof Uint8Array
-          ? raw.slice()
-          : new Uint8Array(raw).slice();
-        payload = {
-          type: "stream-write",
-          id,
-          data: copy.buffer,
-          position: chunk.position,
-          chunkType: chunk.type,
-        };
-        transfer = [copy.buffer];
-      } else if (chunk instanceof ArrayBuffer) {
-        const copy = chunk.slice(0);
-        payload = { type: "stream-write", id, data: copy };
-        transfer = [copy];
-      } else if (ArrayBuffer.isView(chunk)) {
-        const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
-        payload = { type: "stream-write", id, data: copy.buffer };
-        transfer = [copy.buffer];
-      } else {
-        payload = { type: "stream-write", id, data: chunk };
+      if (await canEncodeVideo("avc", { width, height, bitrate, hardwareAcceleration })) {
+        return hardwareAcceleration;
       }
-
-      return new Promise((resolve, reject) => {
-        pendingAcks.set(id, { resolve, reject });
-        self.postMessage(payload, transfer);
-      });
-    },
-    close: () => {
-      const id = nextWriteId++;
-      return new Promise((resolve, reject) => {
-        pendingAcks.set(id, { resolve, reject });
-        self.postMessage({ type: "stream-close", id });
-      });
-    },
-  });
-}
-
-async function waitForBackpressure(canvasSource) {
-  const internalEncoder = canvasSource?._encoder ?? canvasSource?.encoder;
-  while (!cancelled && internalEncoder && internalEncoder.encodeQueueSize > MAX_ENCODE_QUEUE) {
-    await new Promise((r) => setTimeout(r, 4));
-  }
-}
-
-self.onmessage = async (event) => {
-  const msg = event.data;
-  if (!msg) return;
-
-  if (msg.type === "stream-ack") {
-    const entry = pendingAcks.get(msg.id);
-    if (entry) {
-      pendingAcks.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error));
-      else entry.resolve();
+    } catch {
+      // try the next preference
     }
-    return;
   }
+  throw new UnsupportedError(`H.264 ENCODING AT ${width}x${height} IS NOT SUPPORTED BY THIS BROWSER/GPU.`);
+}
 
-  if (msg.type === "cancel") {
-    cancelled = true;
-    return;
-  }
-
-  if (msg.type !== "start") return;
-  cancelled = false;
-
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+async function runExport(msg) {
   const {
     sourceMode,
     videoFile,
@@ -331,142 +278,234 @@ self.onmessage = async (event) => {
     height,
     bitrate = 4_000_000,
     params,
-    bitmapA,
-    bitmapB,
-    streamToDisk = false,
+    writable,
   } = msg;
+  let { bitmapA, bitmapB } = msg;
 
   const w = Math.max(2, width & ~1);
   const h = Math.max(2, height & ~1);
 
-  const offscreen = new OffscreenCanvas(w, h);
-  const glBundle = initOffscreenWebGL(offscreen);
-  if (!glBundle) {
-    self.postMessage({ type: "error", message: "OFFSCREEN WEBGL COMPOSITOR UNAVAILABLE." });
-    bitmapA?.close?.();
-    bitmapB?.close?.();
-    return;
-  }
-
-  const target = streamToDisk
-    ? createMainThreadStreamTarget()
-    : new BufferTarget();
-
-  const output = new Output({
-    format: new Mp4OutputFormat({ fastStart: streamToDisk ? undefined : "in-memory" }),
-    target,
-  });
-
-  const codec = await pickAvcCodec(w, h, fps, bitrate);
-  const videoSource = new CanvasSource(offscreen, {
-    codec,
-    bitrate,
-    hardwareAcceleration: "prefer-hardware",
-  });
-  output.addVideoTrack(videoSource, { frameRate: fps });
-
+  let sinkWriter = null; // our own handle on the disk stream, so we can abort (not commit) on cancel/error
+  let output = null;
   let input = null;
-  let audioPacketSink = null;
-  let audioOutputSource = null;
+  let streamed = false;
 
   try {
-    if (sourceMode === "video" && (videoFile || videoUrl)) {
-      const source = videoFile ? new BlobSource(videoFile) : new UrlSource(videoUrl);
-      input = new Input({ source, formats: ALL_FORMATS });
+    // 1. Preflight ----------------------------------------------------------
+    const hardwareAcceleration = await pickHardwareAcceleration(w, h, bitrate);
+
+    const offscreen = new OffscreenCanvas(w, h);
+    const compositor = new Compositor(offscreen, w, h, params, bitmapA, bitmapB);
+    bitmapA = bitmapB = null; // closed inside Compositor
+
+    // 2. Output target: disk stream if we were given one, else RAM ----------
+    let target;
+    let format;
+    if (writable) {
+      sinkWriter = writable.getWriter();
+      const passthrough = new WritableStream({
+        write: (chunk) => sinkWriter.write(chunk),
+        close: () => sinkWriter.close(),
+        abort: (reason) => sinkWriter.abort(reason),
+      });
+      target = new StreamTarget(passthrough, { chunked: true, chunkSize: STREAM_CHUNK_BYTES });
+      // fastStart:false = lowest memory (moov atom written at the end).
+      format = new Mp4OutputFormat({ fastStart: false });
+      streamed = true;
+    } else {
+      target = new BufferTarget();
+      format = new Mp4OutputFormat({ fastStart: "in-memory" });
+      postProgress(0, 1, "NO DISK STREAMING IN THIS BROWSER — BUFFERING IN MEMORY", true);
+    }
+
+    output = new Output({ format, target });
+
+    const isDemo = sourceMode === "demo";
+    const videoSource = new CanvasSource(offscreen, {
+      codec: "avc",
+      bitrate,
+      hardwareAcceleration,
+      keyFrameInterval: 2,
+    });
+    // Only pin the frame rate for the synthetic source. For real video we keep the
+    // source's own timestamps (snapping to a fixed grid would collide frames at 24/60fps).
+    output.addVideoTrack(videoSource, isDemo ? { frameRate: fps } : {});
+
+    // 3. Input (real video only) -------------------------------------------
+    let videoTrack = null;
+    let audioSink = null;
+    let audioSource = null;
+    let audioDecoderConfig = null;
+    let duration = demoDuration;
+
+    if (!isDemo) {
+      if (!videoFile && !videoUrl) throw new Error("NO VIDEO SOURCE PROVIDED.");
+      input = new Input({
+        source: videoFile ? new BlobSource(videoFile) : new UrlSource(videoUrl),
+        formats: ALL_FORMATS,
+      });
+
+      videoTrack = await input.getPrimaryVideoTrack();
+      if (!videoTrack) throw new Error("NO PRIMARY VIDEO TRACK FOUND IN SOURCE.");
+      if (!(await videoTrack.canDecode())) {
+        throw new UnsupportedError("THIS BROWSER CANNOT DECODE THE SOURCE VIDEO CODEC.");
+      }
+      duration = (await input.computeDuration()) || (await videoTrack.computeDuration()) || 1;
+
+      // Audio: pass compressed packets straight through when the MP4 can hold them.
       const audioTrack = await input.getPrimaryAudioTrack();
-      if (audioTrack && audioTrack.codec && ["aac", "mp3", "opus"].includes(audioTrack.codec)) {
-        audioPacketSink = new EncodedAudioPacketSink(audioTrack);
-        audioOutputSource = new EncodedAudioPacketSource(audioTrack.codec);
-        output.addAudioTrack(audioOutputSource, {
-          sampleRate: audioTrack.sampleRate,
-          numberOfChannels: audioTrack.numberOfChannels,
-        });
+      if (
+        audioTrack &&
+        audioTrack.codec &&
+        PASSTHROUGH_AUDIO.includes(audioTrack.codec) &&
+        format.getSupportedCodecs().includes(audioTrack.codec)
+      ) {
+        audioDecoderConfig = await audioTrack.getDecoderConfig();
+        if (audioDecoderConfig) {
+          audioSink = new EncodedPacketSink(audioTrack);
+          audioSource = new EncodedAudioPacketSource(audioTrack.codec);
+          output.addAudioTrack(audioSource);
+        }
       }
     }
 
     await output.start();
 
-    if (sourceMode === "demo") {
-      const totalFrames = Math.max(1, Math.ceil(demoDuration * fps));
-      const frameDur = 1 / fps;
-      const demoCanvas = new OffscreenCanvas(w, h);
-      const demoCtx = demoCanvas.getContext("2d");
+    // 4. Pipelines ----------------------------------------------------------
+    let videoTs = 0;
+    let videoDone = false;
+    let halted = false;
 
-      for (let i = 0; i < totalFrames; i++) {
-        if (cancelled) break;
-        const t = Math.min(demoDuration, i * frameDur);
-        renderDemoFrameWorker(demoCtx, t, w, h);
-        renderCompositeWorker(glBundle, demoCanvas, bitmapA, bitmapB, params, w, h);
+    const videoLoop = async () => {
+      try {
+        if (isDemo) {
+          const totalFrames = Math.max(1, Math.ceil(demoDuration * fps));
+          const frameDur = 1 / fps;
+          const demoCanvas = new OffscreenCanvas(w, h);
+          const demoCtx = demoCanvas.getContext("2d");
 
-        await waitForBackpressure(videoSource);
-        await videoSource.add(t, frameDur);
+          for (let i = 0; i < totalFrames && !cancelled && !halted; i++) {
+            const t = Math.min(demoDuration, i * frameDur);
+            renderDemoFrameWorker(demoCtx, t, w, h);
+            compositor.render(demoCanvas);
+            // add() captures the canvas synchronously, then we await encoder/disk backpressure.
+            await videoSource.add(t, frameDur);
+            videoTs = t;
+            postProgress(t, demoDuration, `ENCODING ${i + 1} / ${totalFrames}`, i === totalFrames - 1);
+          }
+        } else {
+          const sampleSink = new VideoSampleSink(videoTrack);
+          const fallbackDur = 1 / fps;
 
-        if (i % 6 === 0 || i === totalFrames - 1) {
-          postProgress(t, demoDuration, `ENCODING ${i + 1} / ${totalFrames}`);
+          // Sequential decode (no GOP re-seeking). The generator pre-decodes a few
+          // frames ahead and stalls when we stop pulling, so decode can't outrun encode.
+          for await (const sample of sampleSink.samples()) {
+            let frame = null;
+            try {
+              if (cancelled || halted) break;
+              const ts = Math.max(0, sample.timestamp);
+              const dur = sample.duration > 0 ? sample.duration : fallbackDur;
+
+              frame = sample.toVideoFrame();
+              compositor.render(frame);
+              frame.close(); // release the GPU-backed frame as soon as it's uploaded
+              frame = null;
+
+              const pending = videoSource.add(ts, dur); // captures canvas synchronously
+              sample.close(); // release the decoded sample before we wait on backpressure
+              await pending; // resolves when encoder queue AND disk writer have room
+
+              videoTs = ts;
+              postProgress(ts, duration, `ENCODING @ ${ts.toFixed(1)}s`);
+            } finally {
+              if (frame) frame.close();
+              sample.close(); // idempotent; guarantees release on every path
+            }
+          }
         }
+      } finally {
+        videoDone = true;
       }
-    } else {
-      const videoTrack = await input.getPrimaryVideoTrack();
-      if (!videoTrack) {
-        throw new Error("NO PRIMARY VIDEO TRACK FOUND IN SOURCE.");
-      }
-      const duration = (await videoTrack.computeDuration()) || 1;
-      const sampleSink = new VideoSampleSink(videoTrack);
+    };
 
-      // Sequential decode/composite loop (no GOP re-seeking)
-      for await (const sample of sampleSink.samples()) {
-        if (cancelled) {
-          sample.close();
-          break;
+    const audioLoop = async () => {
+      if (!audioSink || !audioSource) return;
+      let first = true;
+      for await (const packet of audioSink.packets()) {
+        if (cancelled || halted) break;
+        // Keep audio from racing far ahead of video so the muxer stays interleaved.
+        while (!cancelled && !halted && !videoDone && packet.timestamp > videoTs + AUDIO_LEAD_SECONDS) {
+          await sleep(10);
         }
-        try {
-          const tsSec = sample.timestamp;
-          const durSec = sample.duration || 1 / fps;
-          renderCompositeWorker(glBundle, sample, bitmapA, bitmapB, params, w, h);
-          await waitForBackpressure(videoSource);
-          await videoSource.add(tsSec, durSec);
-          postProgress(tsSec, duration, `ENCODING @ ${tsSec.toFixed(1)}s`);
-        } finally {
-          // Strict memory management: release decoded VideoSample / underlying VideoFrame immediately
-          sample.close();
-        }
+        await audioSource.add(packet, first ? { decoderConfig: audioDecoderConfig } : undefined);
+        first = false;
       }
+    };
 
-      // Pass through / remux source audio packets without re-encoding
-      if (!cancelled && audioPacketSink && audioOutputSource) {
-        for await (const packet of audioPacketSink.packets()) {
-          if (cancelled) break;
-          await audioOutputSource.add(packet);
-        }
-      }
-    }
+    // Run together; if either side fails, tell the other to stop.
+    await Promise.all([
+      videoLoop().catch((e) => { halted = true; throw e; }),
+      audioLoop().catch((e) => { halted = true; throw e; }),
+    ]);
 
+    // 5. Finish -------------------------------------------------------------
     if (cancelled) {
-      await output.cancel?.();
+      await abortOutput(sinkWriter, output);
       self.postMessage({ type: "cancelled" });
       return;
     }
 
-    postProgress(1, 1, "FINALIZING MP4...");
-    await output.finalize();
+    postProgress(1, 1, "FINALIZING MP4...", true);
+    await output.finalize(); // for StreamTarget this also closes (commits) the file
 
-    if (streamToDisk) {
+    if (streamed) {
       self.postMessage({ type: "done", streamed: true });
     } else {
       const buffer = target.buffer;
       self.postMessage({ type: "done", streamed: false, buffer }, [buffer]);
     }
   } catch (err) {
-    try {
-      await output.cancel?.();
-    } catch {}
-    self.postMessage({
-      type: "error",
-      message: err && err.message ? err.message : "WORKER EXPORT FAILED.",
-    });
+    // Abort (not close) the disk stream so a failed export never leaves a corrupt "finished" file.
+    await abortOutput(sinkWriter, output);
+    if (cancelled) self.postMessage({ type: "cancelled" });
+    else fail(err);
   } finally {
     bitmapA?.close?.();
     bitmapB?.close?.();
-    input?.dispose?.();
+    try { input?.dispose?.(); } catch {}
+  }
+}
+
+async function abortOutput(sinkWriter, output) {
+  try { await sinkWriter?.abort(new Error("export aborted")); } catch {}
+  try { await output?.cancel(); } catch {} // frees the VideoEncoder; its close() on the aborted stream is expected to reject
+}
+
+self.onmessage = (event) => {
+  const msg = event.data;
+  if (!msg) return;
+
+  if (msg.type === "cancel") {
+    cancelled = true;
+    return;
+  }
+
+  if (msg.type === "start") {
+    if (running) return;
+    running = true;
+    cancelled = false;
+    lastProgressAt = 0;
+    runExport(msg)
+      .catch((err) => fail(err))
+      .finally(() => { running = false; });
   }
 };
+
+// Anything that slips past try/catch must still reach the UI instead of hanging it.
+self.addEventListener("unhandledrejection", (e) => {
+  e.preventDefault();
+  fail(e.reason);
+});
+self.addEventListener("error", (e) => {
+  fail(new Error(e.message || "WORKER ERROR."));
+});

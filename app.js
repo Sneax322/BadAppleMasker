@@ -20,6 +20,7 @@
     recorder: null,
     recordedChunks: [],
     isExporting: false,
+    exportMode: null, // "worker" | "recorder" | null
     exportCancelled: false,
     exportPrevLoop: true,
     exportPrevMuted: false,
@@ -486,10 +487,10 @@
     state.lastFrameTs = ts;
 
     if (state.sourceMode === "demo") {
-      if (state.playing || state.isExporting) {
+      if (state.playing || (state.isExporting && state.exportMode === "recorder")) {
         state.demoTime += dt;
         if (state.demoTime >= state.demoDuration) {
-          if (state.isExporting) {
+          if (state.isExporting && state.exportMode === "recorder") {
             state.demoTime = state.demoDuration;
             renderDemoFrame(state.demoTime);
             renderComposite();
@@ -505,14 +506,14 @@
       renderDemoFrame(state.demoTime);
       els.timecode.textContent = `${formatTime(state.demoTime)} / ${formatTime(state.demoDuration)}`;
       els.scrubber.value = Math.round((state.demoTime / state.demoDuration) * 1000);
-      if (state.isExporting) {
+      if (state.isExporting && state.exportMode === "recorder") {
         updateExportUI(state.demoTime, state.demoDuration, "RECORDING DEMO STREAM...");
       }
     } else if (els.sourceVideo.readyState >= 2) {
       const dur = els.sourceVideo.duration || 1;
       els.timecode.textContent = `${formatTime(els.sourceVideo.currentTime)} / ${formatTime(dur)}`;
       els.scrubber.value = Math.round((els.sourceVideo.currentTime / dur) * 1000);
-      if (state.isExporting) {
+      if (state.isExporting && state.exportMode === "recorder") {
         updateExportUI(els.sourceVideo.currentTime, dur, "RECORDING FULL VIDEO...");
       }
     }
@@ -609,9 +610,42 @@
       typeof Worker !== "undefined" &&
       typeof OffscreenCanvas !== "undefined" &&
       typeof VideoEncoder !== "undefined" &&
+      typeof VideoDecoder !== "undefined" &&
       typeof VideoFrame !== "undefined" &&
       typeof createImageBitmap === "function"
     );
+  }
+
+  // Export size: output canvas size, even dimensions, longest side capped at 1280.
+  function computeExportSize() {
+    let w = Math.max(2, els.outputCanvas.width & ~1);
+    let h = Math.max(2, els.outputCanvas.height & ~1);
+    const maxDim = 1280;
+    if (Math.max(w, h) > maxDim) {
+      const ratio = maxDim / Math.max(w, h);
+      w = Math.max(2, Math.round(w * ratio) & ~1);
+      h = Math.max(2, Math.round(h * ratio) & ~1);
+    }
+    return { w, h };
+  }
+
+  // Cheap main-thread probe so we can fall back to MediaRecorder BEFORE asking the user to pick a file.
+  // (The worker re-checks with Mediabunny; this just avoids a pointless save dialog.)
+  async function probeAvcEncode(w, h, bitrate = 4_000_000, framerate = 30) {
+    const codecs = ["avc1.42E01F", "avc1.4D401F", "avc1.640028"];
+    for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+      for (const codec of codecs) {
+        try {
+          const res = await VideoEncoder.isConfigSupported({
+            codec, width: w, height: h, bitrate, framerate, hardwareAcceleration,
+          });
+          if (res && res.supported) return true;
+        } catch {
+          // try next combination
+        }
+      }
+    }
+    return false;
   }
 
   async function pickOutputWritableStream(suggestedName) {
@@ -619,40 +653,23 @@
     try {
       const handle = await window.showSaveFilePicker({
         suggestedName,
-        types: [
-          {
-            description: "MP4 Video",
-            accept: { "video/mp4": [".mp4"] },
-          },
-        ],
+        types: [{ description: "MP4 Video", accept: { "video/mp4": [".mp4"] } }],
       });
       return await handle.createWritable();
     } catch (err) {
       if (err && err.name === "AbortError") {
         throw new Error("EXPORT_CANCELLED_BY_USER");
       }
-      return null;
+      return null; // picker unavailable/blocked: worker will buffer in memory instead
     }
   }
 
-  async function runWorkerMediabunnyExport() {
-    const srcW = els.outputCanvas.width;
-    const srcH = els.outputCanvas.height;
-    let w = Math.max(2, srcW & ~1);
-    let h = Math.max(2, srcH & ~1);
-
-    const maxDim = 1280;
-    if (Math.max(w, h) > maxDim) {
-      const ratio = maxDim / Math.max(w, h);
-      w = Math.max(2, Math.round(w * ratio) & ~1);
-      h = Math.max(2, Math.round(h * ratio) & ~1);
-    }
-
-    const duration = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
+  async function runWorkerMediabunnyExport(size) {
+    const { w, h } = size;
     const suggestedName = `mask-01-export-${w}x${h}-${Date.now()}.mp4`;
 
-    // Must be requested on main thread during user gesture
-    const writableStream = await pickOutputWritableStream(suggestedName);
+    // Must be requested on the main thread during the user gesture.
+    let writableStream = await pickOutputWritableStream(suggestedName);
 
     const [bitmapA, bitmapB] = await Promise.all([
       createImageBitmap(state.imgA),
@@ -665,7 +682,7 @@
         : null;
     const videoUrl =
       state.sourceMode === "video" && !videoFile
-        ? (els.sourceVideo.currentSrc || els.sourceVideo.src || "./video_1.mp4")
+        ? (els.sourceVideo.currentSrc || els.sourceVideo.src || DEFAULT_VIDEO_SRC)
         : null;
 
     const prevPlaying = state.playing;
@@ -674,20 +691,14 @@
     if (state.sourceMode === "video") els.sourceVideo.pause();
 
     return new Promise((resolve, reject) => {
-      const worker = new Worker("./export-worker.js", { type: "module" });
+      // NOTE: filename must match the uploaded worker file.
+      const worker = new Worker("./export-worker-v2.js", { type: "module" });
       activeExportWorker = worker;
 
-      let writableClosed = false;
-      const abortWritable = async () => {
-        if (writableStream && !writableClosed) {
-          writableClosed = true;
-          try {
-            await writableStream.abort();
-          } catch {}
-        }
-      };
-
-      const cleanup = () => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
         activeExportWorker = null;
         worker.terminate();
         state.playing = prevPlaying;
@@ -695,44 +706,17 @@
         if (state.playing && state.sourceMode === "video") {
           els.sourceVideo.play().catch(() => {});
         }
+        fn(value);
       };
 
-      worker.onmessage = async (event) => {
+      // Used by the cancel button if the worker doesn't answer in time.
+      worker.forceStop = () => finish(resolve);
+
+      worker.onmessage = (event) => {
         const msg = event.data;
         if (!msg) return;
 
-        if (msg.type === "stream-write") {
-          try {
-            if (!writableStream) throw new Error("No writable stream available.");
-            const data = msg.data instanceof ArrayBuffer ? new Uint8Array(msg.data) : msg.data;
-            if (typeof msg.position === "number") {
-              await writableStream.write({ type: "write", position: msg.position, data });
-            } else {
-              await writableStream.write(data);
-            }
-            worker.postMessage({ type: "stream-ack", id: msg.id });
-          } catch (err) {
-            worker.postMessage({
-              type: "stream-ack",
-              id: msg.id,
-              error: err && err.message ? err.message : "Stream write failed.",
-            });
-          }
-        } else if (msg.type === "stream-close") {
-          try {
-            if (writableStream && !writableClosed) {
-              writableClosed = true;
-              await writableStream.close();
-            }
-            worker.postMessage({ type: "stream-ack", id: msg.id });
-          } catch (err) {
-            worker.postMessage({
-              type: "stream-ack",
-              id: msg.id,
-              error: err && err.message ? err.message : "Stream close failed.",
-            });
-          }
-        } else if (msg.type === "progress") {
+        if (msg.type === "progress") {
           els.exportPct.textContent = `${Math.round(msg.pct)}%`;
           els.exportProgressBar.style.width = `${msg.pct.toFixed(1)}%`;
           els.exportTimeText.textContent = `${formatTime(msg.current)} / ${formatTime(msg.total)}`;
@@ -745,24 +729,23 @@
             a.href = url;
             a.download = suggestedName;
             a.click();
-            URL.revokeObjectURL(url);
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
           }
-          cleanup();
-          resolve();
+          finish(resolve);
         } else if (msg.type === "cancelled") {
-          await abortWritable();
-          cleanup();
-          resolve();
+          finish(resolve);
         } else if (msg.type === "error") {
-          await abortWritable();
-          cleanup();
-          reject(new Error(msg.message || "WORKER EXPORT FAILED."));
+          const err = new Error(msg.message || "WORKER EXPORT FAILED.");
+          err.unsupported = msg.code === "UNSUPPORTED";
+          finish(reject, err);
         }
       };
 
       worker.onerror = (err) => {
-        cleanup();
-        reject(new Error(err && err.message ? err.message : "WORKER CRASHED."));
+        // A failed script load (404, bad import URL, CORS) fires this with an empty message.
+        const where = err && err.filename ? ` (${err.filename}:${err.lineno || 0})` : "";
+        const text = err && err.message ? err.message : "WORKER SCRIPT FAILED TO LOAD OR CRASHED";
+        finish(reject, new Error(text + where));
       };
 
       const payload = {
@@ -785,11 +768,24 @@
         },
         bitmapA,
         bitmapB,
-        streamToDisk: Boolean(writableStream),
+        writable: writableStream, // transferred below; null => worker buffers in RAM
       };
 
-      // Only transfer ImageBitmaps; FileSystemWritableFileStream stays on the main thread
-      worker.postMessage(payload, [bitmapA, bitmapB]);
+      try {
+        // Transfer the ImageBitmaps and the disk stream itself: after this the worker owns the
+        // file and writes straight to disk, so no main-thread hop per chunk.
+        worker.postMessage(payload, writableStream ? [bitmapA, bitmapB, writableStream] : [bitmapA, bitmapB]);
+      } catch (cloneErr) {
+        // Browser can't transfer the stream: drop disk streaming, keep the export alive in RAM mode.
+        try { writableStream && writableStream.abort(); } catch {}
+        writableStream = null;
+        payload.writable = null;
+        try {
+          worker.postMessage(payload, [bitmapA, bitmapB]);
+        } catch (err2) {
+          finish(reject, err2);
+        }
+      }
     });
   }
 
@@ -887,20 +883,36 @@
     updateExportUI(0, dur, "INITIALIZING WORKER EXPORT...");
 
     try {
-      if (canUseWorkerMediabunnyExport()) {
-        await runWorkerMediabunnyExport();
+      const size = computeExportSize();
+      const workerOk = canUseWorkerMediabunnyExport() && (await probeAvcEncode(size.w, size.h));
+      if (workerOk) {
+        state.exportMode = "worker";
+        try {
+          await runWorkerMediabunnyExport(size);
+        } catch (err) {
+          // Worker said "this browser can't do it" (no H.264 encode, can't decode source, no WebGL): fall back.
+          if (err && err.unsupported && !state.exportCancelled) {
+            state.exportMode = "recorder";
+            updateExportUI(0, dur, "WEBCODECS UNSUPPORTED — RECORDING REAL-TIME...");
+            await runMediaRecorderFallback();
+          } else {
+            throw err;
+          }
+        }
       } else {
-        updateExportUI(0, dur, "WEBCODECS/WORKER UNAVAILABLE — RECORDING...");
+        state.exportMode = "recorder";
+        updateExportUI(0, dur, "WEBCODECS/WORKER UNAVAILABLE — RECORDING REAL-TIME...");
         await runMediaRecorderFallback();
       }
     } catch (err) {
       if (err && err.message === "EXPORT_CANCELLED_BY_USER") {
-        // User cancelled save picker
+        // User dismissed the save picker
       } else if (!state.exportCancelled) {
         showError(`EXPORT FAILED: ${err && err.message ? err.message : "UNKNOWN ERROR"}`);
       }
     } finally {
       state.isExporting = false;
+      state.exportMode = null;
       state.recorder = null;
       activeExportWorker = null;
       els.exportModal.classList.add("hidden");
@@ -1091,8 +1103,10 @@
   els.cancelExportBtn.addEventListener("click", () => {
     state.exportCancelled = true;
     els.exportStatusText.textContent = "CANCELLING...";
-    if (activeExportWorker) {
-      activeExportWorker.postMessage({ type: "cancel" });
+    const w = activeExportWorker;
+    if (w) {
+      w.postMessage({ type: "cancel" });
+      setTimeout(() => { if (activeExportWorker === w && w.forceStop) w.forceStop(); }, 5000);
     }
     finishFullExport();
   });
