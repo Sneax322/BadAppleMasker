@@ -601,22 +601,146 @@
     reader.readAsDataURL(file);
   }
 
-  // Full-Video Export with Loading Screen Overlay
-  async function startFullVideoExport() {
-    if (state.isExporting) return;
+  // Faster-than-realtime frame-by-frame export using WebCodecs + webm-muxer
+  async function runWebCodecsExport(fps = 30) {
+    const { Muxer, ArrayBufferTarget } = await import(
+      "https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs"
+    );
 
-    state.exportCancelled = false;
-    state.isExporting = true;
+    const w = els.outputCanvas.width & ~1;
+    const h = els.outputCanvas.height & ~1;
+    const duration = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
+    const totalFrames = Math.max(1, Math.ceil(duration * fps));
+    const frameDurUs = Math.round(1_000_000 / fps);
+
+    const target = new ArrayBufferTarget();
+    const muxer = new Muxer({
+      target,
+      video: {
+        codec: "V_VP9",
+        width: w,
+        height: h,
+        frameRate: fps,
+      },
+    });
+
+    let encodeError = null;
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (err) => {
+        encodeError = err;
+      },
+    });
+
+    const configs = [
+      { codec: "vp09.00.10.08", width: w, height: h, bitrate: 4_000_000, framerate: fps },
+      { codec: "vp8", width: w, height: h, bitrate: 4_000_000, framerate: fps },
+    ];
+
+    let chosen = null;
+    for (const cfg of configs) {
+      try {
+        const res = await VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) {
+          chosen = cfg;
+          break;
+        }
+      } catch {
+        // try next codec
+      }
+    }
+
+    if (!chosen) {
+      throw new Error("NO SUPPORTED WEBCODECS VP9/VP8 ENCODER IN THIS BROWSER.");
+    }
+
+    encoder.configure(chosen);
+
+    const prevPlaying = state.playing;
+    const prevLoop = state.loop;
+    state.playing = false;
+    els.playPauseBtn.textContent = "PLAY";
+    if (state.sourceMode === "video") {
+      els.sourceVideo.pause();
+      els.sourceVideo.loop = false;
+    }
+
+    try {
+      for (let i = 0; i < totalFrames; i++) {
+        if (state.exportCancelled || encodeError) break;
+
+        const t = Math.min(duration, i / fps);
+        if (state.sourceMode === "demo") {
+          state.demoTime = t;
+          renderDemoFrame(t);
+        } else {
+          await new Promise((resolve) => {
+            const onSeeked = () => {
+              els.sourceVideo.removeEventListener("seeked", onSeeked);
+              resolve();
+            };
+            els.sourceVideo.addEventListener("seeked", onSeeked);
+            els.sourceVideo.currentTime = t;
+          });
+        }
+
+        renderComposite();
+
+        const frame = new VideoFrame(els.outputCanvas, {
+          timestamp: i * frameDurUs,
+          duration: frameDurUs,
+        });
+
+        // Apply simple backpressure so memory stays flat on long videos
+        while (encoder.encodeQueueSize > 8 && !state.exportCancelled && !encodeError) {
+          await new Promise((r) => setTimeout(r, 4));
+        }
+
+        encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+        frame.close();
+
+        if (i % 3 === 0 || i === totalFrames - 1) {
+          updateExportUI(t, duration, `ENCODING FRAME ${i + 1} / ${totalFrames}`);
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      if (encodeError) throw encodeError;
+
+      if (!state.exportCancelled) {
+        updateExportUI(duration, duration, "FINALIZING WEBM...");
+        await encoder.flush();
+        muxer.finalize();
+
+        const blob = new Blob([target.buffer], { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `mask-01-export-${Date.now()}.webm`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } finally {
+      try {
+        encoder.close();
+      } catch {}
+      state.loop = prevLoop;
+      if (state.sourceMode === "video") {
+        els.sourceVideo.loop = prevLoop;
+      }
+      state.playing = prevPlaying;
+      els.playPauseBtn.textContent = state.playing ? "PAUSE" : "PLAY";
+      if (state.playing && state.sourceMode === "video") {
+        els.sourceVideo.play().catch(() => {});
+      }
+    }
+  }
+
+  // Fallback real-time MediaRecorder export (used only if WebCodecs is unavailable)
+  async function runMediaRecorderFallback() {
     state.exportPrevLoop = state.loop;
     state.exportPrevMuted = state.muted;
 
-    els.exportModal.classList.remove("hidden");
-    els.recState.textContent = "EXPORTING";
-    els.exportWebmBtn.disabled = true;
-    els.exportPngBtn.disabled = true;
-    updateExportUI(0, state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration, "PREPARING EXPORT...");
-
-    // Reset playback to start without looping
     if (state.sourceMode === "video") {
       els.sourceVideo.loop = false;
       els.sourceVideo.muted = false;
@@ -641,69 +765,87 @@
       try {
         const vidStream = els.sourceVideo.captureStream();
         vidStream.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
-      } catch {
-        // Proceed without audio track if browser restricts captureStream on source
-      }
+      } catch {}
     }
 
-    const mimeTypes = [
-      "video/webm;codecs=vp9,opus",
-      "video/webm;codecs=vp8,opus",
-      "video/webm",
-    ];
+    const mimeTypes = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
     const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
 
     state.recordedChunks = [];
     const recorder = new MediaRecorder(canvasStream, mimeType ? { mimeType } : undefined);
     state.recorder = recorder;
 
-    const onVideoEnded = () => {
-      finishFullExport();
-    };
-
-    if (state.sourceMode === "video") {
-      els.sourceVideo.addEventListener("ended", onVideoEnded, { once: true });
-    }
-
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
-    };
-
-    recorder.onstop = () => {
+    await new Promise((resolve) => {
+      const onVideoEnded = () => finishFullExport();
       if (state.sourceMode === "video") {
-        els.sourceVideo.removeEventListener("ended", onVideoEnded);
-        els.sourceVideo.loop = state.exportPrevLoop;
-        els.sourceVideo.muted = state.exportPrevMuted;
+        els.sourceVideo.addEventListener("ended", onVideoEnded, { once: true });
       }
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        if (state.sourceMode === "video") {
+          els.sourceVideo.removeEventListener("ended", onVideoEnded);
+          els.sourceVideo.loop = state.exportPrevLoop;
+          els.sourceVideo.muted = state.exportPrevMuted;
+        }
+        if (!state.exportCancelled && state.recordedChunks.length > 0) {
+          const blob = new Blob(state.recordedChunks, { type: "video/webm" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `mask-01-full-${Date.now()}.webm`;
+          a.click();
+          URL.revokeObjectURL(url);
+        }
+        resolve();
+      };
 
-      if (!state.exportCancelled && state.recordedChunks.length > 0) {
-        const blob = new Blob(state.recordedChunks, { type: "video/webm" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `mask-01-full-${Date.now()}.webm`;
-        a.click();
-        URL.revokeObjectURL(url);
+      recorder.start(250);
+      state.playing = true;
+      els.playPauseBtn.textContent = "PAUSE";
+      if (state.sourceMode === "video") {
+        els.sourceVideo.play().catch(() => {
+          showError("PLAYBACK BLOCKED BY BROWSER. CLICK PLAY TO START, THEN EXPORT.");
+          state.exportCancelled = true;
+          finishFullExport();
+        });
       }
+    });
+  }
 
+  // Full-Video Export with Loading Screen Overlay
+  async function startFullVideoExport() {
+    if (state.isExporting) return;
+
+    state.exportCancelled = false;
+    state.isExporting = true;
+
+    els.exportModal.classList.remove("hidden");
+    els.recState.textContent = "EXPORTING";
+    els.exportWebmBtn.disabled = true;
+    els.exportPngBtn.disabled = true;
+    const dur = state.sourceMode === "video" ? (els.sourceVideo.duration || 1) : state.demoDuration;
+    updateExportUI(0, dur, "INITIALIZING FAST EXPORT...");
+
+    try {
+      if (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") {
+        await runWebCodecsExport(30);
+      } else {
+        updateExportUI(0, dur, "WEBCODECS UNAVAILABLE — RECORDING...");
+        await runMediaRecorderFallback();
+      }
+    } catch (err) {
+      if (!state.exportCancelled) {
+        showError(`EXPORT FAILED: ${err && err.message ? err.message : "UNKNOWN ERROR"}`);
+      }
+    } finally {
       state.isExporting = false;
       state.recorder = null;
       els.exportModal.classList.add("hidden");
       els.recState.textContent = "IDLE";
       els.exportWebmBtn.disabled = false;
       els.exportPngBtn.disabled = false;
-    };
-
-    recorder.start(250);
-    state.playing = true;
-    els.playPauseBtn.textContent = "PAUSE";
-
-    if (state.sourceMode === "video") {
-      els.sourceVideo.play().catch(() => {
-        showError("PLAYBACK BLOCKED BY BROWSER. CLICK PLAY TO START, THEN EXPORT.");
-        state.exportCancelled = true;
-        finishFullExport();
-      });
     }
   }
 
